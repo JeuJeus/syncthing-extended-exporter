@@ -9,6 +9,7 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 | File | Purpose |
 |---|---|
 | `syncthing_exporter.py` | Exporter, serves `:9984/metrics` |
+| `Dockerfile` | Image, published to `ghcr.io/jeujeus/syncthing-extended-exporter` |
 | `syncthing_alerts.yml` | Prometheus alert rules |
 | `docker-compose.snippet.yml` | Compose service and Prometheus scrape config |
 | `example.env` | Template for `.env` |
@@ -18,6 +19,21 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 1. Copy `example.env` to `.env` and set `SYNCTHING_API_KEY` to the key from the Syncthing GUI (Actions → Settings → API Key).
 2. Add the service from `docker-compose.snippet.yml` to your compose file, on the same network as Syncthing and Prometheus.
 3. Load `syncthing_alerts.yml` in Prometheus and add the scrape job (60s interval).
+
+## Docker image
+
+CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and pushes it to GHCR. `main` is tagged `latest` and `main`, `v*` git tags become `1.2.3` and `1.2`, and every build also gets a `sha-…` tag. Pull requests build only and push nothing. Each build starts the container and checks that `/metrics` answers before anything is pushed.
+
+Updates:
+
+- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image and the GitHub Actions. When the build and smoke test pass, CI squash-merges the PR and publishes a new image from `main`.
+- A scheduled weekly rebuild picks up patch releases of `python:3.13-alpine`, which keep the same tag and so never get a Dependabot PR.
+
+```sh
+docker run -d -p 9984:9984 -e SYNCTHING_URL=https://syncthing:8384 \
+  -e SYNCTHING_API_KEY=... -e SYNCTHING_INSECURE=1 \
+  ghcr.io/jeujeus/syncthing-extended-exporter:latest
+```
 
 ## Configuration
 

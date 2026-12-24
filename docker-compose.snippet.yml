@@ -1,12 +1,13 @@
 # Add to the compose file that runs Syncthing (same network so "syncthing" resolves).
-# Uses only the official python image; the script is mounted read-only.
 services:
   syncthing-exporter:
-    image: python:3.13-alpine
+    image: ghcr.io/jeujeus/syncthing-extended-exporter:latest
+    # Alternative without the prebuilt image: mount the script into the official python image
+    #   image: python:3.13-alpine
+    #   command: ["python", "-u", "/app/syncthing_exporter.py"]
+    #   volumes:
+    #     - ./syncthing_exporter.py:/app/syncthing_exporter.py:ro
     restart: unless-stopped
-    command: ["python", "-u", "/app/syncthing_exporter.py"]
-    volumes:
-      - ./syncthing_exporter.py:/app/syncthing_exporter.py:ro
     environment:
       SYNCTHING_URL: https://syncthing:8384
       SYNCTHING_API_KEY: ${SYNCTHING_API_KEY}   # put it in .env next to the compose file
