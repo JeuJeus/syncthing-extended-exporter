@@ -6,10 +6,13 @@ on:
     tags: ["v*"]
   pull_request:
   schedule:
-    # Weekly rebuild picks up patch releases of the python:*-alpine base image,
-    # which keep the same tag and so never show up as a Dependabot PR.
+    # Weekly rebuild picks up Alpine package fixes (apk upgrade in the
+    # Dockerfile) that land before a new base image digest does.
     - cron: "17 4 * * 1"
   workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
 
 env:
   REGISTRY: ghcr.io
@@ -22,11 +25,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      # Actions pinned to commit SHAs; Dependabot keeps them current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Alert rule tests
         run: |
@@ -36,7 +42,7 @@ jobs:
             test rules alerts_test.yml
 
       - name: Build for end-to-end test
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           load: true
@@ -49,16 +55,26 @@ jobs:
           docker pull -q syncthing/syncthing:latest
           python3 tests/e2e.py syncthing-extended-exporter:test
 
+      # Block the push on known High/Critical vulnerabilities that have a fix.
+      - name: Vulnerability scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: syncthing-extended-exporter:test
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -69,7 +85,7 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
@@ -77,6 +93,8 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

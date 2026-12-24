@@ -23,16 +23,18 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 
 ## Docker image
 
-CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and pushes it to GHCR. `main` is tagged `latest` and `main`, `v*` git tags become `1.2.3` and `1.2`, and every build also gets a `sha-…` tag. Pull requests build only and push nothing. Nothing is pushed unless the tests below pass.
+CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and pushes it to GHCR. `main` is tagged `latest` and `main`, `v*` git tags become `1.2.3` and `1.2`, and every build also gets a `sha-…` tag. Pull requests build only and push nothing. Nothing is pushed unless the tests below and a vulnerability scan (no fixable High or Critical findings) pass. Pushed images carry an SBOM and build provenance.
 
 Updates:
 
-- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image and the GitHub Actions. When the build and tests pass, CI squash-merges the PR and publishes a new image from `main`.
-- A scheduled weekly rebuild picks up patch releases of the `python:*-alpine` base image, which keep the same tag and so never get a Dependabot PR.
+- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image (pinned by digest) and the GitHub Actions (pinned to commit SHAs). When the build and tests pass, CI squash-merges the PR and publishes a new image from `main`.
+- A scheduled weekly rebuild applies Alpine security fixes that land before a new base image does.
+
+Hardening: the image runs as UID 65534, contains no pip or package manager, keeps its code read-only and works on a read-only root filesystem. `GET /healthz` answers without querying Syncthing and backs the image's `HEALTHCHECK`. The compose snippet also drops all capabilities and sets `no-new-privileges` and memory and process limits; the end-to-end test runs the exporter with the same restrictions.
 
 ```sh
-docker run -d -p 9984:9984 -e SYNCTHING_URL=https://syncthing:8384 \
-  -e SYNCTHING_API_KEY=... -e SYNCTHING_INSECURE=1 \
+docker run -d -p 9984:9984 --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e SYNCTHING_URL=https://syncthing:8384 -e SYNCTHING_API_KEY=... -e SYNCTHING_INSECURE=1 \
   ghcr.io/jeujeus/syncthing-extended-exporter:latest
 ```
 

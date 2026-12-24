@@ -20,6 +20,7 @@ Configuration (environment variables):
 import json
 import os
 import re
+import signal
 import ssl
 import sys
 import time
@@ -173,7 +174,13 @@ def collect():
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.split("?")[0] != "/metrics":
+        path = self.path.split("?")[0]
+        if path == "/healthz":  # liveness only; does not query Syncthing
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path != "/metrics":
             self.send_response(404)
             self.end_headers()
             return
@@ -191,5 +198,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not API_KEY:
         sys.exit("SYNCTHING_API_KEY is not set")
+    # As PID 1 in a container, SIGTERM is ignored unless handled.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"serving on {LISTEN_ADDR}:{LISTEN_PORT}/metrics, querying {URL}", file=sys.stderr)
     ThreadingHTTPServer((LISTEN_ADDR, LISTEN_PORT), Handler).serve_forever()

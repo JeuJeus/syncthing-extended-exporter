@@ -8,6 +8,15 @@ services:
     #   volumes:
     #     - ./syncthing_exporter.py:/app/syncthing_exporter.py:ro
     restart: unless-stopped
+    # Hardening: the exporter only makes outgoing HTTP calls and serves /metrics,
+    # so it needs no root, no capabilities and no writable filesystem.
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    pids_limit: 64
+    # The image's own HEALTHCHECK polls /healthz.
     environment:
       SYNCTHING_URL: https://syncthing:8384
       SYNCTHING_API_KEY: ${SYNCTHING_API_KEY}   # put it in .env next to the compose file

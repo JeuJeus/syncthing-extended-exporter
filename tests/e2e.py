@@ -33,6 +33,9 @@ RUN = "e2e-" + uuid.uuid4().hex[:8]
 NET = RUN
 KEY = "e2e-" + uuid.uuid4().hex
 TIMEOUT = 120
+# Same restrictions as docker-compose.snippet.yml: the image must work under them.
+HARDENED = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--memory", "64m", "--pids-limit", "64"]
 
 failures = []
 
@@ -220,10 +223,10 @@ def run():
          "devices": [{"deviceID": a.id}], "rescanIntervalS": 5},
     )
 
-    sh("docker", "run", "-d", "--name", name("exporter"), "--network", NET,
+    sh("docker", "run", "-d", "--name", name("exporter"), "--network", NET, *HARDENED,
        "-e", "SYNCTHING_URL=http://st-a:8384", "-e", f"SYNCTHING_API_KEY={KEY}",
        "-p", "127.0.0.1::9984", IMAGE)
-    sh("docker", "run", "-d", "--name", name("exporter-down"), "--network", NET,
+    sh("docker", "run", "-d", "--name", name("exporter-down"), "--network", NET, *HARDENED,
        "-e", "SYNCTHING_URL=http://127.0.0.1:1", "-e", "SYNCTHING_API_KEY=x",
        "-p", "127.0.0.1::9984", IMAGE)
 
@@ -317,6 +320,18 @@ def run():
     check("unreachable Syncthing exports nothing else", lambda: len(down) == 1)
 
     check("unknown path is 404", lambda: status(f"http://127.0.0.1:{port}/") == 404)
+    check("/healthz is 200", lambda: status(f"http://127.0.0.1:{port_down}/healthz") == 200)
+    check("container healthcheck reports healthy",
+          lambda: wait(lambda: sh("docker", "inspect", "-f", "{{.State.Health.Status}}",
+                                  name("exporter")) == "healthy", "healthcheck", 30))
+    check("docker stop exits cleanly and fast", lambda: stops_cleanly("exporter"))
+
+
+def stops_cleanly(container):
+    start = time.time()
+    sh("docker", "stop", "-t", "5", name(container))
+    code = sh("docker", "inspect", "-f", "{{.State.ExitCode}}", name(container))
+    return code == "0" and time.time() - start < 3
 
 
 def status(url):
