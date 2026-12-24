@@ -1,4 +1,4 @@
-FROM python:3.13-alpine
+FROM python:3.15-alpine
 
 LABEL org.opencontainers.image.title="syncthing-extended-exporter" \
       org.opencontainers.image.description="Prometheus exporter for Syncthing" \
