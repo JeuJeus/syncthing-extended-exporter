@@ -11,6 +11,7 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 | `syncthing_exporter.py` | Exporter, serves `:9984/metrics` |
 | `Dockerfile` | Image, published to `ghcr.io/jeujeus/syncthing-extended-exporter` |
 | `syncthing_alerts.yml` | Prometheus alert rules |
+| `grafana/syncthing-dashboard.json` | Grafana dashboard |
 | `docker-compose.snippet.yml` | Compose service and Prometheus scrape config |
 | `example.env` | Template for `.env` |
 | `tests/` | End-to-end test and alert rule tests |
@@ -20,6 +21,19 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 1. Copy `example.env` to `.env` and set `SYNCTHING_API_KEY` to the key from the Syncthing GUI (Actions → Settings → API Key).
 2. Add the service from `docker-compose.snippet.yml` to your compose file, on the same network as Syncthing and Prometheus.
 3. Load `syncthing_alerts.yml` in Prometheus and add the scrape job (60s interval).
+4. Optional: import `grafana/syncthing-dashboard.json` in Grafana (Dashboards → New → Import) and pick your Prometheus data source.
+
+## Dashboard
+
+`grafana/syncthing-dashboard.json` shows every metric the exporter has. You can filter it by job, instance, folder and device.
+
+- **Overview**: Syncthing API up, devices connected and offline, folders in error, failed items, system errors, total folder size, bytes still to fetch
+- **Devices**: a table with connection, paused, last seen, completion and bytes still needed, and a timeline of connected, offline and paused
+- **Folders**: a table with state, failed items, size and bytes still to fetch, and a timeline of each folder's state
+- **Sync progress**: completion, bytes and items per device and folder, bytes this server still needs, folder size, and shares that are not active
+- **Exporter**: whether Prometheus reaches the exporter and the exporter reaches Syncthing, and scrape duration
+
+The panels use the `job` label of the scrape job (`syncthing` in the compose snippet).
 
 ## Docker image
 
