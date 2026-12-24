@@ -1,0 +1,26 @@
+# Add to the compose file that runs Syncthing (same network so "syncthing" resolves).
+# Uses only the official python image; the script is mounted read-only.
+services:
+  syncthing-exporter:
+    image: python:3.13-alpine
+    restart: unless-stopped
+    command: ["python", "-u", "/app/syncthing_exporter.py"]
+    volumes:
+      - ./syncthing_exporter.py:/app/syncthing_exporter.py:ro
+    environment:
+      SYNCTHING_URL: https://syncthing:8384
+      SYNCTHING_API_KEY: ${SYNCTHING_API_KEY}   # put it in .env next to the compose file
+      SYNCTHING_INSECURE: "1"                   # GUI uses Syncthing's self-signed cert
+    # no ports: Prometheus reaches it over the docker network
+
+# prometheus.yml:
+#
+# rule_files:
+#   - /etc/prometheus/syncthing_alerts.yml
+#
+# scrape_configs:
+#   - job_name: syncthing
+#     scrape_interval: 60s
+#     scrape_timeout: 30s
+#     static_configs:
+#       - targets: ["syncthing-exporter:9984"]
