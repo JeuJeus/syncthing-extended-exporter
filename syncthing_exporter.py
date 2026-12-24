@@ -15,6 +15,9 @@ Configuration (environment variables):
   LISTEN_ADDR          default 0.0.0.0
   LISTEN_PORT          default 9984
   REQUEST_TIMEOUT      seconds per API call, default 10
+
+Structure: fetch raw API data (the only I/O), turn it into Samples with pure
+functions, render the Samples as Prometheus text.
 """
 
 import json
@@ -26,179 +29,281 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
+from typing import Callable, Iterable, Mapping, NamedTuple
 
-URL = os.environ.get("SYNCTHING_URL", "http://syncthing:8384").rstrip("/")
-API_KEY = os.environ.get("SYNCTHING_API_KEY", "")
-INSECURE = os.environ.get("SYNCTHING_INSECURE", "0") == "1"
-LISTEN_ADDR = os.environ.get("LISTEN_ADDR", "0.0.0.0")
-LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "9984"))
-TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "10"))
-
-_ssl_ctx = ssl.create_default_context()
-if INSECURE:
-    _ssl_ctx.check_hostname = False
-    _ssl_ctx.verify_mode = ssl.CERT_NONE
+# --- configuration -----------------------------------------------------------
 
 
-def api(path, **params):
-    url = URL + path
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"X-API-Key": API_KEY})
-    with urllib.request.urlopen(req, timeout=TIMEOUT, context=_ssl_ctx) as r:
-        return json.loads(r.read() or b"null")
+@dataclass(frozen=True)
+class Config:
+    url: str
+    api_key: str
+    insecure: bool
+    listen_addr: str
+    listen_port: int
+    timeout: float
 
 
-def parse_ts(s):
-    """Syncthing timestamps carry nanoseconds; Python handles at most micro."""
+def load_config(env: Mapping[str, str]) -> Config:
+    return Config(
+        url=env.get("SYNCTHING_URL", "http://syncthing:8384").rstrip("/"),
+        api_key=env.get("SYNCTHING_API_KEY", ""),
+        insecure=env.get("SYNCTHING_INSECURE", "0") == "1",
+        listen_addr=env.get("LISTEN_ADDR", "0.0.0.0"),
+        listen_port=int(env.get("LISTEN_PORT", "9984")),
+        timeout=float(env.get("REQUEST_TIMEOUT", "10")),
+    )
+
+
+# --- metric model ------------------------------------------------------------
+
+HELP = {
+    "syncthing_up": "1 if the Syncthing API answered",
+    "syncthing_system_errors": "Entries in Syncthing's system error list",
+    "syncthing_device_connected": "1 if the remote device is connected",
+    "syncthing_device_paused": "1 if the device is paused on this server",
+    "syncthing_device_last_seen_timestamp_seconds": "Unix time the device was last seen (0 = never)",
+    "syncthing_folder_paused": "1 if the folder is paused",
+    "syncthing_folder_state": "Current folder state (1 = active state)",
+    "syncthing_folder_errors": "Items that failed to sync in this folder",
+    "syncthing_folder_need_bytes": "Bytes this server still needs to fetch",
+    "syncthing_folder_global_bytes": "Total size of the folder (global state)",
+    "syncthing_device_folder_completion_percent":
+        "How in sync the remote device is with the folder (0-100)",
+    "syncthing_device_folder_need_bytes": "Bytes the remote device still needs",
+    "syncthing_device_folder_need_items": "Items the remote device still needs",
+    "syncthing_device_folder_remote_state":
+        "Whether the remote device shares the folder back (1 = active state)",
+    "syncthing_exporter_scrape_duration_seconds": "Time spent querying Syncthing",
+}
+
+FOLDER_STATES = ("idle", "scanning", "scan-waiting", "sync-waiting", "sync-preparing",
+                 "syncing", "cleaning", "clean-waiting", "error", "unknown")
+REMOTE_STATES = ("valid", "paused", "notSharing", "unknown")
+
+
+class Sample(NamedTuple):
+    name: str
+    value: float
+    labels: tuple[tuple[str, str], ...] = ()
+
+
+def sample(name: str, value, /, **labels) -> Sample:
+    return Sample(name, float(value), tuple(labels.items()))
+
+
+def flag(value) -> int:
+    return 1 if value else 0
+
+
+def one_hot(name: str, active: str, states: Iterable[str], /, **labels) -> list[Sample]:
+    """One series per possible state, 1 for the active one."""
+    return [sample(name, flag(s == active), state=s, **labels) for s in states]
+
+
+# --- pure transformations: API data -> samples -------------------------------
+
+
+def parse_ts(s: str | None) -> float:
+    """Unix time of a Syncthing timestamp; 0 for missing, invalid or "never"."""
     if not s:
         return 0.0
-    s = re.sub(r"(\.\d{6})\d+", r"\1", s).replace("Z", "+00:00")
+    # Syncthing sends nanoseconds; fromisoformat takes at most microseconds.
+    iso = re.sub(r"(\.\d{6})\d+", r"\1", s).replace("Z", "+00:00")
     try:
-        ts = datetime.fromisoformat(s).timestamp()
+        return max(datetime.fromisoformat(iso).timestamp(), 0.0)  # never = 1970-01-01
     except ValueError:
         return 0.0
-    return max(ts, 0.0)  # "never seen" is 1970-01-01
 
 
-def esc(v):
+def device_names(devices: list[dict], my_id: str) -> dict[str, str]:
+    """Remote device ID -> display name (configured name or short ID)."""
+    return {d["deviceID"]: d.get("name") or d["deviceID"][:7]
+            for d in devices if d["deviceID"] != my_id}
+
+
+def device_samples(devices: list[dict], names: dict[str, str],
+                   connections: dict, stats: dict) -> list[Sample]:
+    def for_device(d: dict) -> list[Sample]:
+        did = d["deviceID"]
+        labels = dict(device_id=did, name=names[did])
+        return [
+            sample("syncthing_device_connected",
+                   flag(connections.get(did, {}).get("connected")), **labels),
+            sample("syncthing_device_paused", flag(d.get("paused")), **labels),
+            sample("syncthing_device_last_seen_timestamp_seconds",
+                   parse_ts(stats.get(did, {}).get("lastSeen")), **labels),
+        ]
+    return list(chain.from_iterable(for_device(d) for d in devices if d["deviceID"] in names))
+
+
+def folder_labels(folder: dict) -> dict[str, str]:
+    return dict(folder=folder["id"], folder_label=folder.get("label") or folder["id"])
+
+
+def folder_status_samples(status: dict, labels: dict) -> list[Sample]:
+    return [
+        *one_hot("syncthing_folder_state", status.get("state") or "unknown",
+                 FOLDER_STATES, **labels),
+        sample("syncthing_folder_errors",
+               status.get("errors", status.get("pullErrors", 0)) or 0, **labels),
+        sample("syncthing_folder_need_bytes", status.get("needBytes", 0), **labels),
+        sample("syncthing_folder_global_bytes", status.get("globalBytes", 0), **labels),
+    ]
+
+
+def completion_samples(completion: dict, labels: dict) -> list[Sample]:
+    return [
+        sample("syncthing_device_folder_completion_percent",
+               completion.get("completion", 0), **labels),
+        sample("syncthing_device_folder_need_bytes", completion.get("needBytes", 0), **labels),
+        sample("syncthing_device_folder_need_items",
+               completion.get("needItems", 0) + completion.get("needDeletes", 0), **labels),
+        *one_hot("syncthing_device_folder_remote_state",
+                 completion.get("remoteState", "unknown"), REMOTE_STATES, **labels),
+    ]
+
+
+# --- rendering ---------------------------------------------------------------
+
+
+def escape(v: str) -> str:
     return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-class Metrics:
-    def __init__(self):
-        self.lines = []
-        self.declared = set()
-
-    def add(self, name, help_, value, /, **labels):
-        if name not in self.declared:
-            self.lines.append(f"# HELP {name} {help_}")
-            self.lines.append(f"# TYPE {name} gauge")
-            self.declared.add(name)
-        lbl = ",".join(f'{k}="{esc(v)}"' for k, v in labels.items())
-        self.lines.append(f"{name}{{{lbl}}} {float(value)}" if lbl else f"{name} {float(value)}")
-
-    def text(self):
-        return "\n".join(self.lines) + "\n"
+def render_line(s: Sample) -> str:
+    labels = ",".join(f'{k}="{escape(v)}"' for k, v in s.labels)
+    return f"{s.name}{{{labels}}} {s.value}" if labels else f"{s.name} {s.value}"
 
 
-FOLDER_STATES = ["idle", "scanning", "scan-waiting", "sync-waiting", "sync-preparing",
-                 "syncing", "cleaning", "clean-waiting", "error", "unknown"]
-REMOTE_STATES = ["valid", "paused", "notSharing", "unknown"]
+def render(samples: Iterable[Sample]) -> str:
+    """Prometheus text format; all series of a metric grouped under one header,
+    metrics in order of first appearance."""
+    by_name: dict[str, list[Sample]] = {}
+    for s in samples:
+        by_name.setdefault(s.name, []).append(s)
+    lines = chain.from_iterable(
+        [f"# HELP {name} {HELP[name]}", f"# TYPE {name} gauge", *map(render_line, group)]
+        for name, group in by_name.items())
+    return "\n".join(lines) + "\n"
 
 
-def collect():
-    m = Metrics()
+# --- I/O: Syncthing API ------------------------------------------------------
+
+Api = Callable[..., object]
+
+
+def make_api(cfg: Config) -> Api:
+    ctx = ssl.create_default_context()
+    if cfg.insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+    def api(path: str, **params):
+        query = "?" + urllib.parse.urlencode(params) if params else ""
+        req = urllib.request.Request(cfg.url + path + query, headers={"X-API-Key": cfg.api_key})
+        with urllib.request.urlopen(req, timeout=cfg.timeout, context=ctx) as r:
+            return json.loads(r.read() or b"null")
+    return api
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def attempt(what: str, fn: Callable[[], list[Sample]]) -> list[Sample]:
+    """Samples from fn, or none (logged) if one optional API call fails."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        log(f"{what}: {e}")
+        return []
+
+
+def folder_samples(api: Api, folder: dict, my_id: str, names: dict[str, str]) -> list[Sample]:
+    labels = folder_labels(folder)
+    paused = sample("syncthing_folder_paused", flag(folder.get("paused")), **labels)
+    if folder.get("paused"):
+        return [paused]
+    fid = folder["id"]
+    status = attempt(f"folder {fid}",
+                     lambda: folder_status_samples(api("/rest/db/status", folder=fid), labels))
+    remote = [d["deviceID"] for d in folder.get("devices", []) if d["deviceID"] != my_id]
+    completions = chain.from_iterable(
+        attempt(f"completion {fid}/{did[:7]}",
+                lambda did=did: completion_samples(
+                    api("/rest/db/completion", folder=fid, device=did),
+                    dict(device_id=did, name=names.get(did, did[:7]), **labels)))
+        for did in remote)
+    return [paused, *status, *completions]
+
+
+def collect(api: Api) -> list[Sample]:
     start = time.time()
     try:
         my_id = api("/rest/system/status")["myID"]
         devices = api("/rest/config/devices")
         folders = api("/rest/config/folders")
-        conns = api("/rest/system/connections").get("connections", {})
-        dstats = api("/rest/stats/device") or {}
-        syserr = (api("/rest/system/error") or {}).get("errors") or []
+        connections = api("/rest/system/connections").get("connections", {})
+        stats = api("/rest/stats/device") or {}
+        errors = (api("/rest/system/error") or {}).get("errors") or []
     except Exception as e:  # noqa: BLE001
-        print(f"scrape failed: {e}", file=sys.stderr)
-        m.add("syncthing_up", "1 if the Syncthing API answered", 0)
-        return m.text()
+        log(f"scrape failed: {e}")
+        return [sample("syncthing_up", 0)]
 
-    m.add("syncthing_up", "1 if the Syncthing API answered", 1)
-    m.add("syncthing_system_errors", "Entries in Syncthing's system error list", len(syserr))
-
-    names = {}
-    for d in devices:
-        did = d["deviceID"]
-        if did == my_id:
-            continue
-        name = d.get("name") or did[:7]
-        names[did] = name
-        c = conns.get(did, {})
-        m.add("syncthing_device_connected", "1 if the remote device is connected",
-              1 if c.get("connected") else 0, device_id=did, name=name)
-        m.add("syncthing_device_paused", "1 if the device is paused on this server",
-              1 if d.get("paused") else 0, device_id=did, name=name)
-        m.add("syncthing_device_last_seen_timestamp_seconds",
-              "Unix time the device was last seen (0 = never)",
-              parse_ts(dstats.get(did, {}).get("lastSeen")), device_id=did, name=name)
-
-    for f in folders:
-        fid, label = f["id"], f.get("label") or f["id"]
-        fl = dict(folder=fid, folder_label=label)
-        m.add("syncthing_folder_paused", "1 if the folder is paused", 1 if f.get("paused") else 0, **fl)
-        if f.get("paused"):
-            continue
-        try:
-            st = api("/rest/db/status", folder=fid)
-            state = st.get("state") or "unknown"
-            for s in FOLDER_STATES:
-                m.add("syncthing_folder_state", "Current folder state (1 = active state)",
-                      1 if s == state else 0, state=s, **fl)
-            m.add("syncthing_folder_errors", "Items that failed to sync in this folder",
-                  st.get("errors", st.get("pullErrors", 0)) or 0, **fl)
-            m.add("syncthing_folder_need_bytes", "Bytes this server still needs to fetch",
-                  st.get("needBytes", 0), **fl)
-            m.add("syncthing_folder_global_bytes", "Total size of the folder (global state)",
-                  st.get("globalBytes", 0), **fl)
-        except Exception as e:  # noqa: BLE001
-            print(f"folder {fid}: {e}", file=sys.stderr)
-
-        for fd in f.get("devices", []):
-            did = fd["deviceID"]
-            if did == my_id:
-                continue
-            dl = dict(device_id=did, name=names.get(did, did[:7]), **fl)
-            try:
-                comp = api("/rest/db/completion", folder=fid, device=did)
-            except Exception as e:  # noqa: BLE001
-                print(f"completion {fid}/{did[:7]}: {e}", file=sys.stderr)
-                continue
-            m.add("syncthing_device_folder_completion_percent",
-                  "How in sync the remote device is with the folder (0-100)",
-                  comp.get("completion", 0), **dl)
-            m.add("syncthing_device_folder_need_bytes", "Bytes the remote device still needs",
-                  comp.get("needBytes", 0), **dl)
-            m.add("syncthing_device_folder_need_items", "Items the remote device still needs",
-                  comp.get("needItems", 0) + comp.get("needDeletes", 0), **dl)
-            rs = comp.get("remoteState", "unknown")
-            for s in REMOTE_STATES:
-                m.add("syncthing_device_folder_remote_state",
-                      "Whether the remote device shares the folder back (1 = active state)",
-                      1 if s == rs else 0, state=s, **dl)
-
-    m.add("syncthing_exporter_scrape_duration_seconds", "Time spent querying Syncthing",
-          time.time() - start)
-    return m.text()
+    names = device_names(devices, my_id)
+    return [
+        sample("syncthing_up", 1),
+        sample("syncthing_system_errors", len(errors)),
+        *device_samples(devices, names, connections, stats),
+        *chain.from_iterable(folder_samples(api, f, my_id, names) for f in folders),
+        sample("syncthing_exporter_scrape_duration_seconds", time.time() - start),
+    ]
 
 
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        path = self.path.split("?")[0]
-        if path == "/healthz":  # liveness only; does not query Syncthing
-            self.send_response(200)
-            self.send_header("Content-Length", "0")
+# --- HTTP server -------------------------------------------------------------
+
+Response = tuple[int, dict[str, str], bytes]
+
+
+def make_handler(routes: Mapping[str, Callable[[], Response]]) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            route = routes.get(self.path.split("?")[0], lambda: (404, {}, b""))
+            code, headers, body = route()
+            self.send_response(code)
+            for k, v in {**headers, "Content-Length": str(len(body))}.items():
+                self.send_header(k, v)
             self.end_headers()
-            return
-        if path != "/metrics":
-            self.send_response(404)
-            self.end_headers()
-            return
-        body = collect().encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; version=0.0.4")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+            self.wfile.write(body)
 
-    def log_message(self, *args):
-        pass
+        def log_message(self, *args):
+            pass
+    return Handler
 
 
-if __name__ == "__main__":
-    if not API_KEY:
+def routes(api: Api) -> dict[str, Callable[[], Response]]:
+    return {
+        "/metrics": lambda: (200, {"Content-Type": "text/plain; version=0.0.4"},
+                             render(collect(api)).encode()),
+        "/healthz": lambda: (200, {}, b""),  # liveness only; does not query Syncthing
+    }
+
+
+def main() -> None:
+    cfg = load_config(os.environ)
+    if not cfg.api_key:
         sys.exit("SYNCTHING_API_KEY is not set")
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    print(f"serving on {LISTEN_ADDR}:{LISTEN_PORT}/metrics, querying {URL}", file=sys.stderr)
-    ThreadingHTTPServer((LISTEN_ADDR, LISTEN_PORT), Handler).serve_forever()
+    log(f"serving on {cfg.listen_addr}:{cfg.listen_port}/metrics, querying {cfg.url}")
+    handler = make_handler(routes(make_api(cfg)))
+    ThreadingHTTPServer((cfg.listen_addr, cfg.listen_port), handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

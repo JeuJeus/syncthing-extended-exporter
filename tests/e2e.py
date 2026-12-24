@@ -3,11 +3,11 @@
 End-to-end test: real Syncthing instances, real exporter image, real scrape.
 
 Setup (all containers on one private docker network):
-  st-a       Syncthing the exporter watches
-  st-b       Syncthing peer of st-a; shares folder "shared" both ways
-  ghost      device known to st-a that never connects (made-up ID)
-  parked     device known to st-a, paused
-  exporter   the image under test, pointed at st-a
+  st-a           Syncthing the exporter watches
+  st-b           Syncthing peer of st-a; shares folder "shared" both ways
+  ghost          device known to st-a that never connects (made-up ID)
+  parked         device known to st-a, paused
+  exporter       the image under test, pointed at st-a
   exporter-down  the same image, pointed at nothing
 
 st-a also offers folder "only-a" to st-b, which st-b never accepts, so st-a
@@ -18,46 +18,69 @@ Usage: tests/e2e.py [IMAGE]   (default: syncthing-extended-exporter:test)
 Needs docker. SYNCTHING_IMAGE overrides the Syncthing image.
 """
 
+import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
+from dataclasses import dataclass
+from typing import Callable, Iterator, NamedTuple
+
+# --- run parameters ----------------------------------------------------------
 
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "syncthing-extended-exporter:test"
 ST_IMAGE = os.environ.get("SYNCTHING_IMAGE", "syncthing/syncthing:latest")
 RUN = "e2e-" + uuid.uuid4().hex[:8]
-NET = RUN
 KEY = "e2e-" + uuid.uuid4().hex
 TIMEOUT = 120
+ST_USER = "1000:1000"  # the user Syncthing runs as inside its image
 # Same restrictions as docker-compose.snippet.yml: the image must work under them.
-HARDENED = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--memory", "64m", "--pids-limit", "64"]
+HARDENED = ("--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--memory", "64m", "--pids-limit", "64")
+# Keep everything on the docker network and fast.
+ST_OPTIONS = {"globalAnnounceEnabled": False, "localAnnounceEnabled": False,
+              "relaysEnabled": False, "natEnabled": False, "urAccepted": -1,
+              "reconnectionIntervalS": 2}
+PAYLOAD = "hello from st-b\n" * 1000
+DEVICE_ID = re.compile(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}")
 
-failures = []
+# --- generic helpers ---------------------------------------------------------
 
 
-def sh(*args, check=True):
+def container(short: str) -> str:
+    return f"{RUN}-{short}"
+
+
+def sh(*args: str, check: bool = True) -> str:
     r = subprocess.run(args, capture_output=True, text=True)
     if check and r.returncode != 0:
         raise RuntimeError(f"{' '.join(args)} failed:\n{r.stdout}{r.stderr}")
     return r.stdout.strip()
 
 
-def name(n):
-    return f"{RUN}-{n}"
+def succeeds(*args: str) -> bool:
+    return subprocess.run(args, capture_output=True).returncode == 0
 
 
-def host_port(container, port):
-    # "127.0.0.1:49153" (possibly several lines, e.g. IPv6)
-    out = sh("docker", "port", name(container), str(port)).splitlines()[0]
-    return out.rsplit(":", 1)[1]
+def retry(fn: Callable, what: str, timeout: float = TIMEOUT):
+    """First truthy result of fn, retried until timeout; exceptions count as not yet."""
+    end, last = time.time() + timeout, None
+    while time.time() < end:
+        try:
+            if result := fn():
+                return result
+        except Exception as e:  # noqa: BLE001
+            last = e
+        time.sleep(0.5)
+    raise RuntimeError(f"timed out waiting for {what}" + (f" (last error: {last})" if last else ""))
 
 
-def http(url, method="GET", body=None, key=KEY):
+def http(url: str, method: str = "GET", body=None, key: str = KEY) -> bytes:
     data = body.encode() if isinstance(body, str) else (
         json.dumps(body).encode() if body is not None else None)
     req = urllib.request.Request(url, data=data, method=method,
@@ -69,180 +92,285 @@ def http(url, method="GET", body=None, key=KEY):
         raise RuntimeError(f"{method} {url}: {e.code} {e.read().decode(errors='replace')}") from e
 
 
-class Syncthing:
-    def __init__(self, short):
-        self.short = short
-        sh("docker", "run", "-d", "--name", name(short), "--network", NET,
-           "--network-alias", short, "-e", f"STGUIAPIKEY={KEY}",
-           "-p", "127.0.0.1::8384", ST_IMAGE)
-        self.base = None
-
-    def add(self, kind, *items):
-        for item in items:
-            self.api(f"/rest/config/{kind}", "POST", item)
-
-    def api(self, path, method="GET", body=None):
-        raw = http(self.base + path, method, body)
-        return json.loads(raw) if raw else None
-
-    def wait_ready(self):
-        self.base = f"http://127.0.0.1:{host_port(self.short, 8384)}"
-        wait(lambda: self.api("/rest/system/status")["myID"], f"{self.short} API")
-        self.id = self.api("/rest/system/status")["myID"]
-
-    def mkdir(self, path, writable=True):
-        """Folder directory. A root-owned one keeps Syncthing from creating its
-        .stfolder marker, which puts the folder in error state."""
-        user = ["-u", "1000:1000"] if writable else []
-        sh("docker", "exec", *user, name(self.short), "mkdir", "-p", path)
+def status(url: str) -> int:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
 
 
-def wait(fn, what, timeout=TIMEOUT):
-    end = time.time() + timeout
-    last = None
-    while time.time() < end:
-        try:
-            v = fn()
-            if v:
-                return v
-        except Exception as e:  # noqa: BLE001
-            last = e
-        time.sleep(0.5)
-    raise RuntimeError(f"timed out waiting for {what}" + (f" (last error: {last})" if last else ""))
+# --- docker ------------------------------------------------------------------
 
 
-def generate_ids(n):
+def run_container(short: str, image: str, *args: str) -> None:
+    sh("docker", "run", "-d", "--name", container(short), "--network", RUN,
+       "--network-alias", short, *args, image)
+
+
+def host_port(short: str, port: int) -> str:
+    # e.g. "127.0.0.1:49153", possibly followed by more lines
+    return sh("docker", "port", container(short), str(port)).splitlines()[0].rsplit(":", 1)[1]
+
+
+def as_st_user(short: str, *cmd: str) -> None:
+    sh("docker", "exec", "-u", ST_USER, container(short), *cmd)
+
+
+def generate_ids(n: int) -> list[str]:
     """n fresh device IDs from one container run. The ID is only printed in
     the log (stdout or stderr, depending on version)."""
     script = "; ".join(f"syncthing generate --home /tmp/gen{i}" for i in range(n))
     r = subprocess.run(["docker", "run", "--rm", "--entrypoint", "sh", ST_IMAGE, "-c", script],
                        capture_output=True, text=True)
-    ids = re.findall(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}", r.stdout + r.stderr)
-    if len(set(ids)) != n:
+    ids = list(dict.fromkeys(DEVICE_ID.findall(r.stdout + r.stderr)))
+    if len(ids) != n:
         raise RuntimeError(f"could not generate {n} device IDs:\n{r.stdout}{r.stderr}")
-    return list(dict.fromkeys(ids))
+    return ids
 
 
-def parse_metrics(text):
-    """{(name, frozenset(labels)): value}"""
-    out = {}
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        m = re.match(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})? (\S+)$', line)
-        if not m:
-            raise AssertionError(f"unparseable metrics line: {line!r}")
-        labels = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(2) or ""))
-        out[(m.group(1), frozenset(labels.items()))] = float(m.group(3))
-    return out
+@contextlib.contextmanager
+def docker_network() -> Iterator[None]:
+    """Private network; on exit all containers of this run and the network are removed."""
+    sh("docker", "network", "create", RUN)
+    try:
+        yield
+    finally:
+        ids = sh("docker", "ps", "-aq", "--filter", f"name={RUN}-", check=False).split()
+        if ids:
+            sh("docker", "rm", "-f", *ids, check=False)
+        sh("docker", "network", "rm", RUN, check=False)
 
 
-def get(metrics, metric, **labels):
+def dump_logs(*shorts: str) -> None:
+    for short in shorts:
+        r = subprocess.run(["docker", "logs", "--tail", "30", container(short)],
+                           capture_output=True, text=True)
+        print(f"--- logs {short} ---\n{r.stdout}{r.stderr}", file=sys.stderr)
+
+
+# --- Syncthing ---------------------------------------------------------------
+
+
+class Node(NamedTuple):
+    short: str
+    base: str
+    id: str
+
+
+def st_api(node: Node, path: str, method: str = "GET", body=None):
+    raw = http(node.base + path, method, body)
+    return json.loads(raw) if raw else None
+
+
+def start_syncthing(short: str) -> None:
+    run_container(short, ST_IMAGE, "-e", f"STGUIAPIKEY={KEY}", "-p", "127.0.0.1::8384")
+
+
+def connect(short: str) -> Node:
+    base = f"http://127.0.0.1:{host_port(short, 8384)}"
+    my_id = retry(lambda: json.loads(http(base + "/rest/system/status"))["myID"], f"{short} API")
+    return Node(short, base, my_id)
+
+
+def configure(node: Node, devices: list[dict], folders: list[dict]) -> None:
+    # Syncthing 2 takes one device or folder per POST.
+    st_api(node, "/rest/config/options", "PATCH", ST_OPTIONS)
+    for d in devices:
+        st_api(node, "/rest/config/devices", "POST", d)
+    for f in folders:
+        st_api(node, "/rest/config/folders", "POST", f)
+
+
+def folder(fid: str, label: str, *device_ids: str) -> dict:
+    return {"id": fid, "label": label, "path": f"/var/syncthing/{fid}",
+            "devices": [{"deviceID": d} for d in device_ids], "rescanIntervalS": 5}
+
+
+# --- metrics -----------------------------------------------------------------
+
+Metrics = dict[tuple[str, frozenset], float]
+LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})? (\S+)$")
+LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+
+
+def parse_line(line: str) -> tuple[tuple[str, frozenset], float]:
+    m = LINE.match(line)
+    if not m:
+        raise AssertionError(f"unparseable metrics line: {line!r}")
+    return (m.group(1), frozenset(LABEL.findall(m.group(2) or ""))), float(m.group(3))
+
+
+def parse_metrics(text: str) -> Metrics:
+    return dict(parse_line(l) for l in text.splitlines() if l and not l.startswith("#"))
+
+
+def get(metrics: Metrics, metric: str, **labels) -> float:
     """Value of the one series of `metric` whose labels include `labels`."""
-    hits = [v for (n, lbl), v in metrics.items()
-            if n == metric and set(labels.items()) <= set(lbl)]
+    hits = [v for (n, lbl), v in metrics.items() if n == metric and labels.items() <= dict(lbl).items()]
     if len(hits) != 1:
         raise AssertionError(f"{metric}{labels}: expected 1 series, found {len(hits)}")
     return hits[0]
 
 
-def check(desc, fn):
+def scrape(port: str) -> Metrics:
+    return parse_metrics(http(f"http://127.0.0.1:{port}/metrics", key="").decode())
+
+
+def matches(expected: list[tuple[str, dict, float]]) -> Callable[[Metrics], Metrics]:
+    """Returns the metrics if every (metric, labels, value) matches, else raises why not."""
+    def check(m: Metrics) -> Metrics:
+        for metric, labels, value in expected:
+            if (got := get(m, metric, **labels)) != value:
+                raise AssertionError(f"{metric}{labels} is {got}, want {value}")
+        return m
+    return check
+
+
+# --- checks ------------------------------------------------------------------
+
+Check = tuple[str, Callable[[], bool]]
+
+
+@dataclass(frozen=True)
+class Scene:
+    a: Node
+    port: str
+    port_down: str
+    metrics: Metrics
+    metrics_down: Metrics
+
+
+def checks(s: Scene) -> list[Check]:
+    m, a = s.metrics, s.a
+
+    def g(metric, **labels):
+        return get(m, metric, **labels)
+
+    def folder_state_total(fid):
+        return sum(v for (n, lbl), v in m.items()
+                   if n == "syncthing_folder_state" and ("folder", fid) in lbl)
+
+    return [
+        ("syncthing_up is 1", lambda: g("syncthing_up") == 1),
+        ("system errors counted",
+         lambda: g("syncthing_system_errors") == len(st_api(a, "/rest/system/error")["errors"])
+         >= 1),
+        ("own device is not listed",
+         lambda: not any(("device_id", a.id) in lbl for _, lbl in m)),
+        ("st-b connected", lambda: g("syncthing_device_connected", name="st-b") == 1),
+        ("st-b last seen recently",
+         lambda: time.time() - g("syncthing_device_last_seen_timestamp_seconds",
+                                 name="st-b") < 600),
+        ("ghost not connected", lambda: g("syncthing_device_connected", name="ghost") == 0),
+        ("ghost never seen",
+         lambda: g("syncthing_device_last_seen_timestamp_seconds", name="ghost") == 0),
+        ("ghost not paused", lambda: g("syncthing_device_paused", name="ghost") == 0),
+        ("parked paused", lambda: g("syncthing_device_paused", name="parked") == 1),
+        ("parked not connected", lambda: g("syncthing_device_connected", name="parked") == 0),
+        ("folder label exported",
+         lambda: g("syncthing_folder_paused", folder="shared", folder_label="Shared") == 0),
+        ("shared folder idle",
+         lambda: g("syncthing_folder_state", folder="shared", state="idle") == 1),
+        ("exactly one active folder state", lambda: folder_state_total("shared") == 1),
+        ("unwritable folder is in error state",
+         lambda: g("syncthing_folder_state", folder="broken", state="error") == 1
+         and g("syncthing_folder_state", folder="broken", state="idle") == 0),
+        ("shared folder has no errors", lambda: g("syncthing_folder_errors", folder="shared") == 0),
+        ("shared folder needs nothing",
+         lambda: g("syncthing_folder_need_bytes", folder="shared") == 0),
+        ("shared folder global size includes the synced file",
+         lambda: g("syncthing_folder_global_bytes", folder="shared") >= len(PAYLOAD)),
+        ("st-b 100% on shared",
+         lambda: g("syncthing_device_folder_completion_percent",
+                   name="st-b", folder="shared") == 100),
+        ("st-b needs nothing on shared",
+         lambda: g("syncthing_device_folder_need_bytes", name="st-b", folder="shared") == 0
+         and g("syncthing_device_folder_need_items", name="st-b", folder="shared") == 0),
+        ("st-b shares shared back",
+         lambda: g("syncthing_device_folder_remote_state",
+                   name="st-b", folder="shared", state="valid") == 1),
+        ("st-b does not share only-a",
+         lambda: g("syncthing_device_folder_remote_state",
+                   name="st-b", folder="only-a", state="notSharing") == 1),
+        ("never-connected ghost has no valid share",
+         lambda: g("syncthing_device_folder_remote_state",
+                   name="ghost", folder="shared", state="valid") == 0),
+        ("scrape duration exported",
+         lambda: g("syncthing_exporter_scrape_duration_seconds") > 0),
+        ("unreachable Syncthing gives syncthing_up 0",
+         lambda: get(s.metrics_down, "syncthing_up") == 0),
+        ("unreachable Syncthing exports nothing else", lambda: len(s.metrics_down) == 1),
+        ("unknown path is 404", lambda: status(f"http://127.0.0.1:{s.port}/") == 404),
+        ("/healthz is 200", lambda: status(f"http://127.0.0.1:{s.port_down}/healthz") == 200),
+        ("container healthcheck reports healthy",
+         lambda: retry(lambda: sh("docker", "inspect", "-f", "{{.State.Health.Status}}",
+                                  container("exporter")) == "healthy", "healthcheck", 30)),
+        ("docker stop exits cleanly and fast", lambda: stops_cleanly("exporter")),
+    ]
+
+
+def stops_cleanly(short: str) -> bool:
+    start = time.time()
+    sh("docker", "stop", "-t", "5", container(short))
+    exit_code = sh("docker", "inspect", "-f", "{{.State.ExitCode}}", container(short))
+    return exit_code == "0" and time.time() - start < 3
+
+
+def evaluate(check: Check) -> tuple[str, bool]:
+    desc, predicate = check
     try:
-        ok = fn()
-    except AssertionError as e:
-        ok, desc = False, f"{desc}: {e}"
-    print(("PASS " if ok else "FAIL ") + desc)
-    if not ok:
-        failures.append(desc)
+        return desc, bool(predicate())
+    except (AssertionError, RuntimeError) as e:
+        return f"{desc}: {e}", False
 
 
-def scrape(port):
-    return http(f"http://127.0.0.1:{port}/metrics", key="").decode()
+# --- scenario ----------------------------------------------------------------
 
 
-def main():
-    sh("docker", "network", "create", NET)
-    try:
-        run()
-    except Exception:
-        for c in ("st-a", "st-b", "exporter", "exporter-down"):
-            r = subprocess.run(["docker", "logs", "--tail", "30", name(c)],
-                               capture_output=True, text=True)
-            print(f"--- logs {c} ---\n{r.stdout}{r.stderr}", file=sys.stderr)
-        raise
-    finally:
-        ids = sh("docker", "ps", "-aq", "--filter", f"name={RUN}-", check=False).split()
-        if ids:
-            sh("docker", "rm", "-f", *ids, check=False)
-        sh("docker", "network", "rm", NET, check=False)
-    if failures:
-        print(f"\n{len(failures)} check(s) failed", file=sys.stderr)
-        sys.exit(1)
-    print("\nall checks passed")
-
-
-def run():
+def build_scene() -> Scene:
     ghost_id, parked_id = generate_ids(2)
-    a, b = Syncthing("st-a"), Syncthing("st-b")
-    a.wait_ready()
-    b.wait_ready()
+    for short in ("st-a", "st-b"):
+        start_syncthing(short)
+    a, b = connect("st-a"), connect("st-b")
 
-    # Keep everything on the docker network and fast.
-    opts = {"globalAnnounceEnabled": False, "localAnnounceEnabled": False,
-            "relaysEnabled": False, "natEnabled": False, "urAccepted": -1,
-            "reconnectionIntervalS": 2}
-    for s in (a, b):
-        s.api("/rest/config/options", "PATCH", opts)
+    for fid in ("shared", "only-a"):
+        as_st_user("st-a", "mkdir", "-p", f"/var/syncthing/{fid}")
+    as_st_user("st-b", "mkdir", "-p", "/var/syncthing/shared")
+    # Created as root: Syncthing cannot write its folder marker there.
+    sh("docker", "exec", container("st-a"), "mkdir", "-p", "/var/syncthing/broken")
+
+    configure(a,
+              devices=[
+                  {"deviceID": b.id, "name": "st-b", "addresses": ["tcp://st-b:22000"]},
+                  {"deviceID": ghost_id, "name": "ghost", "addresses": ["tcp://192.0.2.1:22000"]},
+                  {"deviceID": parked_id, "name": "parked", "paused": True,
+                   "addresses": ["dynamic"]},
+              ],
+              folders=[folder("shared", "Shared", b.id, ghost_id),
+                       folder("only-a", "Only A", b.id),
+                       folder("broken", "Broken")])
+    configure(b,
+              devices=[{"deviceID": a.id, "name": "st-a", "addresses": ["tcp://st-a:22000"]}],
+              folders=[folder("shared", "Shared", a.id)])
     # Replace startup noise ("Failed to open browser") with one known error.
-    a.api("/rest/system/error/clear", "POST")
-    a.api("/rest/system/error", "POST", "e2e test error")
+    st_api(a, "/rest/system/error/clear", "POST")
+    st_api(a, "/rest/system/error", "POST", "e2e test error")
 
-    a.add("devices",
-        {"deviceID": b.id, "name": "st-b", "addresses": ["tcp://st-b:22000"]},
-        {"deviceID": ghost_id, "name": "ghost", "addresses": ["tcp://192.0.2.1:22000"]},
-        {"deviceID": parked_id, "name": "parked", "paused": True, "addresses": ["dynamic"]},
-    )
-    b.add("devices",
-        {"deviceID": a.id, "name": "st-a", "addresses": ["tcp://st-a:22000"]},
-    )
-
-    for s in (a, b):
-        s.mkdir("/var/syncthing/shared")
-    a.mkdir("/var/syncthing/only-a")
-    a.mkdir("/var/syncthing/broken", writable=False)
-    a.add("folders",
-        {"id": "shared", "label": "Shared", "path": "/var/syncthing/shared",
-         "devices": [{"deviceID": b.id}, {"deviceID": ghost_id}], "rescanIntervalS": 5},
-        {"id": "only-a", "label": "Only A", "path": "/var/syncthing/only-a",
-         "devices": [{"deviceID": b.id}], "rescanIntervalS": 5},
-        {"id": "broken", "label": "Broken", "path": "/var/syncthing/broken",
-         "rescanIntervalS": 5},
-    )
-    b.add("folders",
-        {"id": "shared", "label": "Shared", "path": "/var/syncthing/shared",
-         "devices": [{"deviceID": a.id}], "rescanIntervalS": 5},
-    )
-
-    sh("docker", "run", "-d", "--name", name("exporter"), "--network", NET, *HARDENED,
-       "-e", "SYNCTHING_URL=http://st-a:8384", "-e", f"SYNCTHING_API_KEY={KEY}",
-       "-p", "127.0.0.1::9984", IMAGE)
-    sh("docker", "run", "-d", "--name", name("exporter-down"), "--network", NET, *HARDENED,
-       "-e", "SYNCTHING_URL=http://127.0.0.1:1", "-e", "SYNCTHING_API_KEY=x",
-       "-p", "127.0.0.1::9984", IMAGE)
-
-    port = wait(lambda: host_port("exporter", 9984), "exporter port")
-    port_down = wait(lambda: host_port("exporter-down", 9984), "exporter-down port")
+    run_container("exporter", IMAGE, *HARDENED, "-p", "127.0.0.1::9984",
+                  "-e", "SYNCTHING_URL=http://st-a:8384", "-e", f"SYNCTHING_API_KEY={KEY}")
+    run_container("exporter-down", IMAGE, *HARDENED, "-p", "127.0.0.1::9984",
+                  "-e", "SYNCTHING_URL=http://127.0.0.1:1", "-e", "SYNCTHING_API_KEY=x")
+    port, port_down = host_port("exporter", 9984), host_port("exporter-down", 9984)
 
     # A file written on st-b must arrive on st-a.
-    payload = "hello from st-b\n" * 1000
-    sh("docker", "exec", "-u", "1000:1000", name("st-b"), "sh", "-c",
-       f"printf '%s' '{payload}' > /var/syncthing/shared/hello.txt")
-    b.api("/rest/db/scan?folder=shared", "POST")
-    wait(lambda: subprocess.run(["docker", "exec", name("st-a"), "test", "-f",
-                                 "/var/syncthing/shared/hello.txt"]).returncode == 0,
-         "hello.txt to sync from st-b to st-a")
+    as_st_user("st-b", "sh", "-c", f"printf '%s' '{PAYLOAD}' > /var/syncthing/shared/hello.txt")
+    st_api(b, "/rest/db/scan?folder=shared", "POST")
+    retry(lambda: succeeds("docker", "exec", container("st-a"), "test", "-f",
+                           "/var/syncthing/shared/hello.txt"),
+          "hello.txt to sync from st-b to st-a")
 
-    expected = [
+    settled = matches([
         ("syncthing_device_connected", dict(name="st-b"), 1),
         ("syncthing_device_folder_completion_percent", dict(name="st-b", folder="shared"), 100),
         ("syncthing_device_folder_remote_state",
@@ -250,96 +378,27 @@ def run():
         ("syncthing_folder_state", dict(folder="shared", state="idle"), 1),
         ("syncthing_folder_need_bytes", dict(folder="shared"), 0),
         ("syncthing_folder_state", dict(folder="broken", state="error"), 1),
-    ]
-
-    def settled():
-        m = parse_metrics(scrape(port))
-        for metric, labels, value in expected:
-            got = get(m, metric, **labels)
-            if got != value:
-                raise AssertionError(f"{metric}{labels} is {got}, want {value}")
-        return m
-    m = wait(settled, "exporter to report st-a and st-b in sync")
-
-    print(f"scraped {len(m)} series from the exporter\n")
-    check("syncthing_up is 1", lambda: get(m, "syncthing_up") == 1)
-    check("system errors counted",
-          lambda: get(m, "syncthing_system_errors") == len(a.api("/rest/system/error")["errors"])
-          and get(m, "syncthing_system_errors") >= 1)
-    check("own device is not listed",
-          lambda: not any(n == "syncthing_device_connected" and ("device_id", a.id) in lbl
-                          for n, lbl in m))
-    check("st-b connected", lambda: get(m, "syncthing_device_connected", name="st-b") == 1)
-    check("st-b last seen recently",
-          lambda: time.time() - get(m, "syncthing_device_last_seen_timestamp_seconds",
-                                    name="st-b") < 600)
-    check("ghost not connected", lambda: get(m, "syncthing_device_connected", name="ghost") == 0)
-    check("ghost never seen",
-          lambda: get(m, "syncthing_device_last_seen_timestamp_seconds", name="ghost") == 0)
-    check("ghost not paused", lambda: get(m, "syncthing_device_paused", name="ghost") == 0)
-    check("parked paused", lambda: get(m, "syncthing_device_paused", name="parked") == 1)
-    check("parked not connected",
-          lambda: get(m, "syncthing_device_connected", name="parked") == 0)
-    check("folder label exported",
-          lambda: get(m, "syncthing_folder_paused", folder="shared",
-                      folder_label="Shared") == 0)
-    check("shared folder idle",
-          lambda: get(m, "syncthing_folder_state", folder="shared", state="idle") == 1)
-    check("exactly one active folder state",
-          lambda: sum(v for (n, lbl), v in m.items()
-                      if n == "syncthing_folder_state" and ("folder", "shared") in lbl) == 1)
-    check("folder without marker is in error state",
-          lambda: get(m, "syncthing_folder_state", folder="broken", state="error") == 1
-          and get(m, "syncthing_folder_state", folder="broken", state="idle") == 0)
-    check("shared folder has no errors",
-          lambda: get(m, "syncthing_folder_errors", folder="shared") == 0)
-    check("shared folder needs nothing",
-          lambda: get(m, "syncthing_folder_need_bytes", folder="shared") == 0)
-    check("shared folder global size includes the synced file",
-          lambda: get(m, "syncthing_folder_global_bytes", folder="shared") >= len(payload))
-    check("st-b 100% on shared",
-          lambda: get(m, "syncthing_device_folder_completion_percent",
-                      name="st-b", folder="shared") == 100)
-    check("st-b needs nothing on shared",
-          lambda: get(m, "syncthing_device_folder_need_bytes", name="st-b", folder="shared") == 0
-          and get(m, "syncthing_device_folder_need_items", name="st-b", folder="shared") == 0)
-    check("st-b shares shared back",
-          lambda: get(m, "syncthing_device_folder_remote_state",
-                      name="st-b", folder="shared", state="valid") == 1)
-    check("st-b does not share only-a",
-          lambda: get(m, "syncthing_device_folder_remote_state",
-                      name="st-b", folder="only-a", state="notSharing") == 1)
-    check("ghost has completion series on shared",
-          lambda: get(m, "syncthing_device_folder_remote_state",
-                      name="ghost", folder="shared", state="valid") == 0)
-    check("scrape duration exported",
-          lambda: get(m, "syncthing_exporter_scrape_duration_seconds") > 0)
-
-    down = wait(lambda: parse_metrics(scrape(port_down)), "exporter-down to answer")
-    check("unreachable Syncthing gives syncthing_up 0", lambda: get(down, "syncthing_up") == 0)
-    check("unreachable Syncthing exports nothing else", lambda: len(down) == 1)
-
-    check("unknown path is 404", lambda: status(f"http://127.0.0.1:{port}/") == 404)
-    check("/healthz is 200", lambda: status(f"http://127.0.0.1:{port_down}/healthz") == 200)
-    check("container healthcheck reports healthy",
-          lambda: wait(lambda: sh("docker", "inspect", "-f", "{{.State.Health.Status}}",
-                                  name("exporter")) == "healthy", "healthcheck", 30))
-    check("docker stop exits cleanly and fast", lambda: stops_cleanly("exporter"))
+    ])
+    metrics = retry(lambda: settled(scrape(port)), "exporter to report st-a and st-b in sync")
+    metrics_down = retry(lambda: scrape(port_down), "exporter-down to answer")
+    return Scene(a, port, port_down, metrics, metrics_down)
 
 
-def stops_cleanly(container):
-    start = time.time()
-    sh("docker", "stop", "-t", "5", name(container))
-    code = sh("docker", "inspect", "-f", "{{.State.ExitCode}}", name(container))
-    return code == "0" and time.time() - start < 3
+def main() -> None:
+    with docker_network():
+        try:
+            scene = build_scene()
+            results = [evaluate(c) for c in checks(scene)]
+        except Exception:
+            dump_logs("st-a", "st-b", "exporter", "exporter-down")
+            raise
 
-
-def status(url):
-    try:
-        urllib.request.urlopen(url, timeout=5)
-        return 200
-    except urllib.error.HTTPError as e:
-        return e.code
+    print(f"scraped {len(scene.metrics)} series from the exporter\n")
+    print("\n".join(("PASS " if ok else "FAIL ") + desc for desc, ok in results))
+    failed = [desc for desc, ok in results if not ok]
+    if failed:
+        sys.exit(f"\n{len(failed)} check(s) failed")
+    print("\nall checks passed")
 
 
 if __name__ == "__main__":
