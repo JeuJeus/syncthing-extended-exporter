@@ -1994,7 +1994,7 @@
       "gridPos": {
         "x": 0,
         "y": 48,
-        "w": 12,
+        "w": 8,
         "h": 6
       },
       "targets": [
@@ -2062,16 +2062,74 @@
     {
       "id": 24,
       "type": "timeseries",
-      "title": "Scrape duration",
-      "description": "Time the exporter spent querying the Syncthing API per scrape. It grows with folders \u00d7 devices; keep it below the scrape timeout.",
+      "title": "Data age",
+      "description": "How old the served data is with background collection: up to COLLECT_INTERVAL plus the scrape interval. Rising steadily means collections keep failing. Empty when the exporter collects on every scrape.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "x": 12,
+        "x": 8,
         "y": 48,
-        "w": 12,
+        "w": 8,
+        "h": 6
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "time() - syncthing_exporter_last_collect_timestamp_seconds{job=~\"$job\", instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Collection duration",
+      "description": "Time the exporter spent querying the Syncthing API per collection. It grows with folders \u00d7 devices. With COLLECT_INTERVAL=0 keep it below the scrape timeout; otherwise below COLLECT_INTERVAL.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 48,
+        "w": 8,
         "h": 6
       },
       "targets": [

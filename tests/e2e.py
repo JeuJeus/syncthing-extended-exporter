@@ -7,8 +7,9 @@ Setup (all containers on one private docker network):
   st-b           Syncthing peer of st-a; shares folder "shared" both ways
   ghost          device known to st-a that never connects (made-up ID)
   parked         device known to st-a, paused
-  exporter       the image under test, pointed at st-a
-  exporter-down  the same image, pointed at nothing
+  exporter       the image under test, pointed at st-a, collecting every second
+  exporter-scrape  the same image, pointed at st-a, collecting on every scrape
+  exporter-down  the same image, pointed at nothing, default background collection
 
 st-a also offers folder "only-a" to st-b, which st-b never accepts, so st-a
 sees st-b as "notSharing" for it. Folder "broken" on st-a is not writable
@@ -239,6 +240,7 @@ class Scene:
     port_down: str
     metrics: Metrics
     metrics_down: Metrics
+    metrics_scrape: Metrics
 
 
 def checks(s: Scene) -> list[Check]:
@@ -298,9 +300,19 @@ def checks(s: Scene) -> list[Check]:
                    name="ghost", folder="shared", state="valid") == 0),
         ("scrape duration exported",
          lambda: g("syncthing_exporter_scrape_duration_seconds") > 0),
+        ("background collection is recent",
+         lambda: time.time() - g("syncthing_exporter_last_collect_timestamp_seconds") < 30),
+        ("collection on scrape works",
+         lambda: get(s.metrics_scrape, "syncthing_up") == 1
+         and get(s.metrics_scrape, "syncthing_device_connected", name="st-b") == 1),
+        ("collection on scrape has no collect timestamp",
+         lambda: not any(n == "syncthing_exporter_last_collect_timestamp_seconds"
+                         for n, _ in s.metrics_scrape)),
         ("unreachable Syncthing gives syncthing_up 0",
          lambda: get(s.metrics_down, "syncthing_up") == 0),
-        ("unreachable Syncthing exports nothing else", lambda: len(s.metrics_down) == 1),
+        ("unreachable Syncthing exports nothing else",
+         lambda: {n for n, _ in s.metrics_down}
+         == {"syncthing_up", "syncthing_exporter_last_collect_timestamp_seconds"}),
         ("unknown path is 404", lambda: status(f"http://127.0.0.1:{s.port}/") == 404),
         ("/healthz is 200", lambda: status(f"http://127.0.0.1:{s.port_down}/healthz") == 200),
         ("container healthcheck reports healthy",
@@ -357,11 +369,14 @@ def build_scene() -> Scene:
     st_api(a, "/rest/system/error/clear", "POST")
     st_api(a, "/rest/system/error", "POST", "e2e test error")
 
-    run_container("exporter", IMAGE, *HARDENED, "-p", "127.0.0.1::9984",
-                  "-e", "SYNCTHING_URL=http://st-a:8384", "-e", f"SYNCTHING_API_KEY={KEY}")
+    for short, interval in (("exporter", "1"), ("exporter-scrape", "0")):
+        run_container(short, IMAGE, *HARDENED, "-p", "127.0.0.1::9984",
+                      "-e", "SYNCTHING_URL=http://st-a:8384", "-e", f"SYNCTHING_API_KEY={KEY}",
+                      "-e", f"COLLECT_INTERVAL={interval}")
     run_container("exporter-down", IMAGE, *HARDENED, "-p", "127.0.0.1::9984",
                   "-e", "SYNCTHING_URL=http://127.0.0.1:1", "-e", "SYNCTHING_API_KEY=x")
     port, port_down = host_port("exporter", 9984), host_port("exporter-down", 9984)
+    port_scrape = host_port("exporter-scrape", 9984)
 
     # A file written on st-b must arrive on st-a.
     as_st_user("st-b", "sh", "-c", f"printf '%s' '{PAYLOAD}' > /var/syncthing/shared/hello.txt")
@@ -381,7 +396,8 @@ def build_scene() -> Scene:
     ])
     metrics = retry(lambda: settled(scrape(port)), "exporter to report st-a and st-b in sync")
     metrics_down = retry(lambda: scrape(port_down), "exporter-down to answer")
-    return Scene(a, port, port_down, metrics, metrics_down)
+    metrics_scrape = retry(lambda: scrape(port_scrape), "exporter-scrape to answer")
+    return Scene(a, port, port_down, metrics, metrics_down, metrics_scrape)
 
 
 def main() -> None:
@@ -390,7 +406,7 @@ def main() -> None:
             scene = build_scene()
             results = [evaluate(c) for c in checks(scene)]
         except Exception:
-            dump_logs("st-a", "st-b", "exporter", "exporter-down")
+            dump_logs("st-a", "st-b", "exporter", "exporter-scrape", "exporter-down")
             raise
 
     print(f"scraped {len(scene.metrics)} series from the exporter\n")

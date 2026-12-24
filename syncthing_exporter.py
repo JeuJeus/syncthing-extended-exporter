@@ -2,7 +2,8 @@
 """
 Minimal Prometheus exporter for Syncthing. Python standard library only.
 
-It asks the Syncthing REST API on every scrape and exposes:
+It queries the Syncthing REST API in the background every COLLECT_INTERVAL
+seconds (or on every scrape, with COLLECT_INTERVAL=0) and exposes:
   - per remote device: connected, paused, last seen
   - per folder x device: completion %, bytes/items the device still needs, remote state
   - per folder: state, error count, bytes the server itself still needs
@@ -16,6 +17,8 @@ Configuration (environment variables):
   LISTEN_PORT          default 9984
   REQUEST_TIMEOUT      seconds per API call, default 10
   MAX_PARALLEL_REQUESTS  per-folder API calls in flight at once, default 4
+  COLLECT_INTERVAL     seconds between background collections, default 60;
+                       0 queries Syncthing on every scrape instead
 
 Structure: fetch raw API data (the only I/O), turn it into Samples with pure
 functions, render the Samples as Prometheus text.
@@ -27,6 +30,7 @@ import re
 import signal
 import ssl
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -49,6 +53,7 @@ class Config:
     listen_port: int
     timeout: float
     parallel: int
+    interval: float
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -60,6 +65,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         listen_port=int(env.get("LISTEN_PORT", "9984")),
         timeout=float(env.get("REQUEST_TIMEOUT", "10")),
         parallel=max(int(env.get("MAX_PARALLEL_REQUESTS", "4")), 1),
+        interval=max(float(env.get("COLLECT_INTERVAL", "60")), 0.0),
     )
 
 
@@ -83,6 +89,8 @@ HELP = {
     "syncthing_device_folder_remote_state":
         "Whether the remote device shares the folder back (1 = active state)",
     "syncthing_exporter_scrape_duration_seconds": "Time spent querying Syncthing",
+    "syncthing_exporter_last_collect_timestamp_seconds":
+        "Unix time the served data was collected (background collection only)",
 }
 
 FOLDER_STATES = ("idle", "scanning", "scan-waiting", "sync-waiting", "sync-preparing",
@@ -283,9 +291,49 @@ def collect(api: Api, parallel: int = 1) -> list[Sample]:
     ]
 
 
+# --- background collection ---------------------------------------------------
+
+
+class Collector:
+    """Calls `collect` every `interval` seconds in a daemon thread and keeps
+    the latest result, rendered, so scrapes never wait for Syncthing."""
+
+    def __init__(self, collect: Callable[[], list[Sample]], interval: float):
+        self._collect, self._interval = collect, interval
+        self._latest: bytes | None = None
+        self._ready = threading.Event()
+
+    def start(self) -> "Collector":
+        threading.Thread(target=self._loop, name="collector", daemon=True).start()
+        return self
+
+    def _loop(self) -> None:
+        while True:
+            start = time.monotonic()
+            self.run_once()
+            time.sleep(max(self._interval - (time.monotonic() - start), 0))
+
+    def run_once(self) -> None:
+        try:
+            samples = self._collect()
+        except Exception as e:  # noqa: BLE001  keep serving the previous result
+            log(f"collection failed: {e}")
+            return
+        self._latest = render(
+            [*samples, sample("syncthing_exporter_last_collect_timestamp_seconds", time.time())]
+        ).encode()
+        self._ready.set()
+
+    def latest(self, wait: float) -> bytes | None:
+        """The last rendered result; before the first one, waits up to `wait` seconds."""
+        self._ready.wait(wait)
+        return self._latest
+
+
 # --- HTTP server -------------------------------------------------------------
 
 Response = tuple[int, dict[str, str], bytes]
+METRICS_TYPE = {"Content-Type": "text/plain; version=0.0.4"}
 
 
 def make_handler(routes: Mapping[str, Callable[[], Response]]) -> type[BaseHTTPRequestHandler]:
@@ -304,10 +352,22 @@ def make_handler(routes: Mapping[str, Callable[[], Response]]) -> type[BaseHTTPR
     return Handler
 
 
-def routes(api: Api, parallel: int = 1) -> dict[str, Callable[[], Response]]:
+def on_scrape(collect_now: Callable[[], list[Sample]]) -> Callable[[], Response]:
+    return lambda: (200, METRICS_TYPE, render(collect_now()).encode())
+
+
+def from_collector(collector: Collector, wait: float) -> Callable[[], Response]:
+    def metrics() -> Response:
+        body = collector.latest(wait)
+        if body is None:
+            return 503, {}, b"first collection not finished yet\n"
+        return 200, METRICS_TYPE, body
+    return metrics
+
+
+def routes(metrics: Callable[[], Response]) -> dict[str, Callable[[], Response]]:
     return {
-        "/metrics": lambda: (200, {"Content-Type": "text/plain; version=0.0.4"},
-                             render(collect(api, parallel)).encode()),
+        "/metrics": metrics,
         "/healthz": lambda: (200, {}, b""),  # liveness only; does not query Syncthing
     }
 
@@ -318,9 +378,19 @@ def main() -> None:
         sys.exit("SYNCTHING_API_KEY is not set")
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    log(f"serving on {cfg.listen_addr}:{cfg.listen_port}/metrics, querying {cfg.url}")
-    handler = make_handler(routes(make_api(cfg), cfg.parallel))
-    ThreadingHTTPServer((cfg.listen_addr, cfg.listen_port), handler).serve_forever()
+    api = make_api(cfg)
+
+    def collect_now() -> list[Sample]:
+        return collect(api, cfg.parallel)
+
+    if cfg.interval:
+        metrics = from_collector(Collector(collect_now, cfg.interval).start(), cfg.timeout)
+        mode = f"every {cfg.interval:g}s in the background"
+    else:
+        metrics, mode = on_scrape(collect_now), "on every scrape"
+    log(f"serving on {cfg.listen_addr}:{cfg.listen_port}/metrics, querying {cfg.url} {mode}")
+    ThreadingHTTPServer((cfg.listen_addr, cfg.listen_port),
+                        make_handler(routes(metrics))).serve_forever()
 
 
 if __name__ == "__main__":

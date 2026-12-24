@@ -2,7 +2,7 @@
 
 A small Prometheus exporter for Syncthing, plus alert rules. It uses only the Python standard library.
 
-It reads Syncthing's REST API on each scrape. The alerts fire when a device stops connecting, a folder falls behind or reports errors, or Syncthing itself is unreachable.
+It reads Syncthing's REST API in the background, every 60 seconds by default, so a scrape returns immediately however slow Syncthing is to answer. The alerts fire when a device stops connecting, a folder falls behind or reports errors, or Syncthing itself is unreachable.
 
 ## Files
 
@@ -31,7 +31,7 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 - **Devices**: a table with connection, paused, last seen, completion and bytes still needed, and a timeline of connected, offline and paused
 - **Folders**: a table with state, failed items, size and bytes still to fetch, and a timeline of each folder's state
 - **Sync progress**: completion, bytes and items per device and folder, bytes this server still needs, folder size, and shares that are not active
-- **Exporter**: whether Prometheus reaches the exporter and the exporter reaches Syncthing, and scrape duration
+- **Exporter**: whether Prometheus reaches the exporter and the exporter reaches Syncthing, how old the data is, and how long a collection takes
 
 The panels use the `job` label of the scrape job (`syncthing` in the compose snippet).
 
@@ -56,7 +56,7 @@ docker run -d -p 9984:9984 --read-only --cap-drop ALL --security-opt no-new-priv
 
 Both run in CI on every build. Locally they need only Docker.
 
-- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, and the unreachable-Syncthing case. Takes about 10 seconds.
+- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. Takes about 10 seconds.
 - `tests/alerts_test.yml`: `promtool` unit tests that feed made-up metrics into `syncthing_alerts.yml` and check which alerts fire, and when.
 
 ```sh
@@ -76,6 +76,9 @@ docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus t
 | `LISTEN_ADDR` / `LISTEN_PORT` | `0.0.0.0` / `9984` | Exporter address |
 | `REQUEST_TIMEOUT` | `10` | Seconds per API call |
 | `MAX_PARALLEL_REQUESTS` | `4` | Per-folder API calls (folder status, device completion) in flight at once; `1` runs them one by one |
+| `COLLECT_INTERVAL` | `60` | Seconds between background collections; `0` queries Syncthing on every scrape instead |
+
+With background collection, `/metrics` serves the result of the last collection, so values can be up to `COLLECT_INTERVAL` seconds old; `syncthing_exporter_last_collect_timestamp_seconds` says when it ran. Until the first collection finishes, `/metrics` waits up to `REQUEST_TIMEOUT` and then answers 503. Several Prometheus servers scraping the same exporter no longer multiply the load on Syncthing.
 
 ## Alerts
 
