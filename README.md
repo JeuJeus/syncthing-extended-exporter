@@ -75,6 +75,7 @@ docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus t
 | `SYNCTHING_INSECURE` | `0` | `1` accepts a self-signed certificate |
 | `LISTEN_ADDR` / `LISTEN_PORT` | `0.0.0.0` / `9984` | Exporter address |
 | `REQUEST_TIMEOUT` | `10` | Seconds per API call |
+| `MAX_PARALLEL_REQUESTS` | `4` | Per-folder API calls (folder status, device completion) in flight at once; `1` runs them one by one |
 
 ## Alerts
 

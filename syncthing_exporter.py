@@ -15,6 +15,7 @@ Configuration (environment variables):
   LISTEN_ADDR          default 0.0.0.0
   LISTEN_PORT          default 9984
   REQUEST_TIMEOUT      seconds per API call, default 10
+  MAX_PARALLEL_REQUESTS  per-folder API calls in flight at once, default 4
 
 Structure: fetch raw API data (the only I/O), turn it into Samples with pure
 functions, render the Samples as Prometheus text.
@@ -29,6 +30,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +48,7 @@ class Config:
     listen_addr: str
     listen_port: int
     timeout: float
+    parallel: int
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -56,6 +59,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         listen_addr=env.get("LISTEN_ADDR", "0.0.0.0"),
         listen_port=int(env.get("LISTEN_PORT", "9984")),
         timeout=float(env.get("REQUEST_TIMEOUT", "10")),
+        parallel=max(int(env.get("MAX_PARALLEL_REQUESTS", "4")), 1),
     )
 
 
@@ -224,25 +228,38 @@ def attempt(what: str, fn: Callable[[], list[Sample]]) -> list[Sample]:
         return []
 
 
-def folder_samples(api: Api, folder: dict, my_id: str, names: dict[str, str]) -> list[Sample]:
+Task = Callable[[], list[Sample]]
+
+
+def folder_tasks(api: Api, folder: dict, my_id: str, names: dict[str, str]) -> list[Task]:
+    """The work for one folder as independent tasks: one status call, one
+    completion call per remote device. Each task never raises."""
     labels = folder_labels(folder)
     paused = sample("syncthing_folder_paused", flag(folder.get("paused")), **labels)
     if folder.get("paused"):
-        return [paused]
+        return [lambda: [paused]]
     fid = folder["id"]
-    status = attempt(f"folder {fid}",
-                     lambda: folder_status_samples(api("/rest/db/status", folder=fid), labels))
+
+    def status() -> list[Sample]:
+        return [paused, *attempt(f"folder {fid}", lambda: folder_status_samples(
+            api("/rest/db/status", folder=fid), labels))]
+
+    def completion(did: str) -> Task:
+        return lambda: attempt(f"completion {fid}/{did[:7]}", lambda: completion_samples(
+            api("/rest/db/completion", folder=fid, device=did),
+            dict(device_id=did, name=names.get(did, did[:7]), **labels)))
+
     remote = [d["deviceID"] for d in folder.get("devices", []) if d["deviceID"] != my_id]
-    completions = chain.from_iterable(
-        attempt(f"completion {fid}/{did[:7]}",
-                lambda did=did: completion_samples(
-                    api("/rest/db/completion", folder=fid, device=did),
-                    dict(device_id=did, name=names.get(did, did[:7]), **labels)))
-        for did in remote)
-    return [paused, *status, *completions]
+    return [status, *map(completion, remote)]
 
 
-def collect(api: Api) -> list[Sample]:
+def run_parallel(tasks: list[Task], workers: int) -> list[Sample]:
+    """Results of all tasks, in task order, with at most `workers` running at once."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(chain.from_iterable(pool.map(lambda task: task(), tasks)))
+
+
+def collect(api: Api, parallel: int = 1) -> list[Sample]:
     start = time.time()
     try:
         my_id = api("/rest/system/status")["myID"]
@@ -256,11 +273,12 @@ def collect(api: Api) -> list[Sample]:
         return [sample("syncthing_up", 0)]
 
     names = device_names(devices, my_id)
+    tasks = list(chain.from_iterable(folder_tasks(api, f, my_id, names) for f in folders))
     return [
         sample("syncthing_up", 1),
         sample("syncthing_system_errors", len(errors)),
         *device_samples(devices, names, connections, stats),
-        *chain.from_iterable(folder_samples(api, f, my_id, names) for f in folders),
+        *run_parallel(tasks, parallel),
         sample("syncthing_exporter_scrape_duration_seconds", time.time() - start),
     ]
 
@@ -286,10 +304,10 @@ def make_handler(routes: Mapping[str, Callable[[], Response]]) -> type[BaseHTTPR
     return Handler
 
 
-def routes(api: Api) -> dict[str, Callable[[], Response]]:
+def routes(api: Api, parallel: int = 1) -> dict[str, Callable[[], Response]]:
     return {
         "/metrics": lambda: (200, {"Content-Type": "text/plain; version=0.0.4"},
-                             render(collect(api)).encode()),
+                             render(collect(api, parallel)).encode()),
         "/healthz": lambda: (200, {}, b""),  # liveness only; does not query Syncthing
     }
 
@@ -301,7 +319,7 @@ def main() -> None:
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log(f"serving on {cfg.listen_addr}:{cfg.listen_port}/metrics, querying {cfg.url}")
-    handler = make_handler(routes(make_api(cfg)))
+    handler = make_handler(routes(make_api(cfg), cfg.parallel))
     ThreadingHTTPServer((cfg.listen_addr, cfg.listen_port), handler).serve_forever()
 
 
