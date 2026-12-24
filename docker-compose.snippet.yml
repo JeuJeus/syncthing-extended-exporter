@@ -3,7 +3,7 @@ services:
   syncthing-exporter:
     image: ghcr.io/jeujeus/syncthing-extended-exporter:latest
     # Alternative without the prebuilt image: mount the script into the official python image
-    #   image: python:3.13-alpine
+    #   image: python:3-alpine
     #   command: ["python", "-u", "/app/syncthing_exporter.py"]
     #   volumes:
     #     - ./syncthing_exporter.py:/app/syncthing_exporter.py:ro

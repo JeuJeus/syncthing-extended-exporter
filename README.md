@@ -27,7 +27,7 @@ CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/a
 Updates:
 
 - Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image and the GitHub Actions. When the build and smoke test pass, CI squash-merges the PR and publishes a new image from `main`.
-- A scheduled weekly rebuild picks up patch releases of `python:3.13-alpine`, which keep the same tag and so never get a Dependabot PR.
+- A scheduled weekly rebuild picks up patch releases of the `python:*-alpine` base image, which keep the same tag and so never get a Dependabot PR.
 
 ```sh
 docker run -d -p 9984:9984 -e SYNCTHING_URL=https://syncthing:8384 \
