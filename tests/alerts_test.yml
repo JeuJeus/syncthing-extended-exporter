@@ -1,0 +1,142 @@
+# Unit tests for syncthing_alerts.yml.
+# Run: promtool test rules tests/alerts_test.yml
+rule_files:
+  - ../syncthing_alerts.yml
+
+tests:
+  # Short-lived conditions: 1m resolution, alerts with for: up to 1h.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="syncthing",instance="exp:9984"}'
+        values: '0x20'
+      - series: 'syncthing_up{instance="exp:9984"}'
+        values: '0x20'
+      - series: 'syncthing_system_errors{instance="exp:9984"}'
+        values: '2x20'
+      - series: 'syncthing_folder_errors{folder="f",folder_label="Photos"}'
+        values: '3x40'
+      - series: 'syncthing_folder_state{folder="f",folder_label="Photos",state="error"}'
+        values: '1x20'
+      - series: 'syncthing_folder_state{folder="g",folder_label="Docs",state="error"}'
+        values: '0x20'
+      - series: 'syncthing_device_folder_remote_state{device_id="B",name="laptop",folder="f",folder_label="Photos",state="notSharing"}'
+        values: '1x70'
+    alert_rule_test:
+      # Nothing fires before its for: duration.
+      - eval_time: 4m
+        alertname: SyncthingExporterDown
+      - eval_time: 4m
+        alertname: SyncthingDown
+      - eval_time: 9m
+        alertname: SyncthingSystemErrors
+      - eval_time: 9m
+        alertname: SyncthingFolderErrorState
+      - eval_time: 29m
+        alertname: SyncthingFolderErrors
+      - eval_time: 59m
+        alertname: SyncthingFolderNotShared
+
+      - eval_time: 6m
+        alertname: SyncthingExporterDown
+        exp_alerts:
+          - exp_labels: {job: syncthing, instance: "exp:9984"}
+            exp_annotations:
+              summary: "Syncthing exporter is not reachable"
+      - eval_time: 6m
+        alertname: SyncthingDown
+        exp_alerts:
+          - exp_labels: {instance: "exp:9984"}
+            exp_annotations:
+              summary: "Syncthing API is not answering"
+      - eval_time: 11m
+        alertname: SyncthingSystemErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "exp:9984"}
+            exp_annotations:
+              summary: "Syncthing reports 2 system errors (see the GUI notifications)"
+      # Only the folder actually in error state, not g.
+      - eval_time: 11m
+        alertname: SyncthingFolderErrorState
+        exp_alerts:
+          - exp_labels: {severity: critical, folder: f, folder_label: Photos, state: error}
+            exp_annotations:
+              summary: "Folder Photos is in error state (missing marker, disk full, permissions...)"
+      - eval_time: 31m
+        alertname: SyncthingFolderErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, folder: f, folder_label: Photos}
+            exp_annotations:
+              summary: "3 items fail to sync in Photos"
+      - eval_time: 61m
+        alertname: SyncthingFolderNotShared
+        exp_alerts:
+          - exp_labels: {severity: warning, device_id: B, name: laptop, folder: f, folder_label: Photos, state: notSharing}
+            exp_annotations:
+              summary: "laptop no longer shares Photos"
+
+  # Long-running conditions. Still 1m resolution: Prometheus only looks back
+  # 5m for a sample, so sparser series would vanish between samples and reset for:.
+  - interval: 1m
+    input_series:
+      # never seen, not connected, not paused -> fires once 7 days have passed
+      - series: 'syncthing_device_last_seen_timestamp_seconds{device_id="A",name="phone"}'
+        values: '0x10500'
+      - series: 'syncthing_device_connected{device_id="A",name="phone"}'
+        values: '0x10500'
+      - series: 'syncthing_device_paused{device_id="A",name="phone"}'
+        values: '0x10500'
+      # paused by the user -> never fires
+      - series: 'syncthing_device_last_seen_timestamp_seconds{device_id="P",name="old-nas"}'
+        values: '0x10500'
+      - series: 'syncthing_device_connected{device_id="P",name="old-nas"}'
+        values: '0x10500'
+      - series: 'syncthing_device_paused{device_id="P",name="old-nas"}'
+        values: '1x10500'
+      # seen every hour (last seen = now) -> never fires
+      - series: 'syncthing_device_last_seen_timestamp_seconds{device_id="S",name="desktop"}'
+        values: '0+60x10500'
+      - series: 'syncthing_device_connected{device_id="S",name="desktop"}'
+        values: '0x10500'
+      - series: 'syncthing_device_paused{device_id="S",name="desktop"}'
+        values: '0x10500'
+
+      - series: 'syncthing_folder_need_bytes{folder="f",folder_label="Photos"}'
+        values: '2048x1600'
+
+      # connected and stuck at 50% -> fires after 12h
+      - series: 'syncthing_device_folder_completion_percent{device_id="B",name="laptop",folder="f",folder_label="Photos"}'
+        values: '50x900'
+      - series: 'syncthing_device_connected{device_id="B",name="laptop"}'
+        values: '1x900'
+      # offline at 50% -> SyncthingDeviceNotSeen's job, not this one
+      - series: 'syncthing_device_folder_completion_percent{device_id="T",name="tablet",folder="f",folder_label="Photos"}'
+        values: '50x900'
+      - series: 'syncthing_device_connected{device_id="T",name="tablet"}'
+        values: '0x900'
+    alert_rule_test:
+      - eval_time: 167h
+        alertname: SyncthingDeviceNotSeen
+      - eval_time: 170h
+        alertname: SyncthingDeviceNotSeen
+        exp_alerts:
+          - exp_labels: {severity: warning, device_id: A, name: phone}
+            exp_annotations:
+              summary: "phone has not connected for 7d 2h 0m 0s"
+
+      - eval_time: 23h
+        alertname: SyncthingFolderBehind
+      - eval_time: 25h
+        alertname: SyncthingFolderBehind
+        exp_alerts:
+          - exp_labels: {severity: warning, folder: f, folder_label: Photos}
+            exp_annotations:
+              summary: "Folder Photos still needs 2kiB for 24h"
+
+      - eval_time: 11h
+        alertname: SyncthingDeviceOutOfSync
+      - eval_time: 13h
+        alertname: SyncthingDeviceOutOfSync
+        exp_alerts:
+          - exp_labels: {severity: warning, device_id: B, name: laptop, folder: f, folder_label: Photos}
+            exp_annotations:
+              summary: "laptop is at 50.0% on Photos for 12h while connected"

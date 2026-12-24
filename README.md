@@ -13,6 +13,7 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 | `syncthing_alerts.yml` | Prometheus alert rules |
 | `docker-compose.snippet.yml` | Compose service and Prometheus scrape config |
 | `example.env` | Template for `.env` |
+| `tests/` | End-to-end test and alert rule tests |
 
 ## Setup
 
@@ -22,17 +23,31 @@ It reads Syncthing's REST API on each scrape. The alerts fire when a device stop
 
 ## Docker image
 
-CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and pushes it to GHCR. `main` is tagged `latest` and `main`, `v*` git tags become `1.2.3` and `1.2`, and every build also gets a `sha-…` tag. Pull requests build only and push nothing. Each build starts the container and checks that `/metrics` answers before anything is pushed.
+CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and pushes it to GHCR. `main` is tagged `latest` and `main`, `v*` git tags become `1.2.3` and `1.2`, and every build also gets a `sha-…` tag. Pull requests build only and push nothing. Nothing is pushed unless the tests below pass.
 
 Updates:
 
-- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image and the GitHub Actions. When the build and smoke test pass, CI squash-merges the PR and publishes a new image from `main`.
+- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image and the GitHub Actions. When the build and tests pass, CI squash-merges the PR and publishes a new image from `main`.
 - A scheduled weekly rebuild picks up patch releases of the `python:*-alpine` base image, which keep the same tag and so never get a Dependabot PR.
 
 ```sh
 docker run -d -p 9984:9984 -e SYNCTHING_URL=https://syncthing:8384 \
   -e SYNCTHING_API_KEY=... -e SYNCTHING_INSECURE=1 \
   ghcr.io/jeujeus/syncthing-extended-exporter:latest
+```
+
+## Tests
+
+Both run in CI on every build. Locally they need only Docker.
+
+- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, and the unreachable-Syncthing case. Takes about 10 seconds.
+- `tests/alerts_test.yml`: `promtool` unit tests that feed made-up metrics into `syncthing_alerts.yml` and check which alerts fire, and when.
+
+```sh
+docker build -t syncthing-extended-exporter:test .
+python3 tests/e2e.py syncthing-extended-exporter:test
+
+docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus test rules alerts_test.yml
 ```
 
 ## Configuration
