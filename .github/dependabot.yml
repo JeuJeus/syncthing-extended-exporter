@@ -8,3 +8,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # Pyright, the type checker (package.json)
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly

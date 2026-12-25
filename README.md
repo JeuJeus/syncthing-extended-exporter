@@ -58,6 +58,7 @@ If you want performance metrics, use the built-in endpoint. The two work side by
 | `docker-compose.snippet.yml` | Compose service and Prometheus config |
 | `example.env` | Template for `.env` |
 | `tests/` | End-to-end test and alert rule tests |
+| `pyrightconfig.json`, `package.json` | Strict type checking for the Python files (development only) |
 
 ## Setup
 
@@ -85,7 +86,8 @@ CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/a
 
 Updates:
 
-- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image (pinned by digest) and the GitHub Actions (pinned to commit SHAs). When the build and tests pass, CI squash-merges the PR and publishes a new image from `main`.
+- Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image (pinned by digest), the GitHub Actions (pinned to commit SHAs) and the type checker. When the build and tests pass, CI squash-merges the PR and publishes a new image from `main`.
+- GitHub does not let the built-in token merge changes to workflow files, so merging GitHub Actions updates automatically needs a fine-grained personal access token for this repository (Contents, Pull requests and Workflows: read and write), stored as the Dependabot secret `DEPENDABOT_MERGE_TOKEN`. Without it, those PRs wait for a manual merge.
 - A scheduled weekly rebuild applies Alpine security fixes that land before a new base image does.
 
 Hardening: the image runs as UID 65534, contains no pip or package manager, keeps its code read-only and works on a read-only root filesystem. `GET /healthz` answers without querying Syncthing and backs the image's `HEALTHCHECK`. The compose snippet also drops all capabilities and sets `no-new-privileges` and memory and process limits; the end-to-end test runs the exporter with the same restrictions.
@@ -98,16 +100,19 @@ docker run -d -p 9984:9984 --read-only --cap-drop ALL --security-opt no-new-priv
 
 ## Tests
 
-Both run in CI on every build. Locally they need only Docker.
+All of these run in CI on every build. Locally the first two need Docker, and the end-to-end test also needs Python 3.12 or newer. The type check needs Node.js.
 
 - `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. Takes about 10 seconds.
 - `tests/alerts_test.yml`: `promtool` unit tests that feed made-up metrics into `syncthing_alerts.yml` and check which alerts fire, and when.
+- Type check: Pyright in strict mode, configured in `pyrightconfig.json`. Pylance in VS Code uses the same file.
 
 ```sh
 docker build -t syncthing-extended-exporter:test .
 python3 tests/e2e.py syncthing-extended-exporter:test
 
 docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus test rules alerts_test.yml
+
+npm ci && npx pyright
 ```
 
 ## Configuration

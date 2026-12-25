@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Development tools only; the exporter itself has no dependencies",
+  "devDependencies": {
+    "pyright": "1.1.414"
+  }
+}
