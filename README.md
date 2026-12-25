@@ -72,6 +72,8 @@ If you want performance metrics, use the built-in endpoint. The two work side by
 
 `grafana/syncthing-dashboard.json` shows every metric the exporter has. You can filter it by job, instance, folder and device.
 
+![Dashboard with example data: two devices are offline, one folder is in error and one is syncing](grafana/screenshots/dashboard-full-dark.png)
+
 - **Overview**: Syncthing API up, devices connected and offline, folders in error, failed items, system errors, total folder size, bytes still to fetch
 - **Devices**: a table with connection, paused, last seen, completion and bytes still needed, and a timeline of connected, offline and paused
 - **Folders**: a table with state, failed items, size and bytes still to fetch, and a timeline of each folder's state
