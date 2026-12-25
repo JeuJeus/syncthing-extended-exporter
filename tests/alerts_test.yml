@@ -39,13 +39,13 @@ tests:
       - eval_time: 6m
         alertname: SyncthingExporterDown
         exp_alerts:
-          - exp_labels: {job: syncthing, instance: "exp:9984"}
+          - exp_labels: {severity: critical, job: syncthing, instance: "exp:9984"}
             exp_annotations:
               summary: "Syncthing exporter is not reachable"
       - eval_time: 6m
         alertname: SyncthingDown
         exp_alerts:
-          - exp_labels: {instance: "exp:9984"}
+          - exp_labels: {severity: critical, instance: "exp:9984"}
             exp_annotations:
               summary: "Syncthing API is not answering"
       - eval_time: 11m

@@ -4,12 +4,16 @@ groups:
       - alert: SyncthingExporterDown
         expr: up{job="syncthing"} == 0
         for: 5m
+        labels:
+          severity: critical
         annotations:
           summary: "Syncthing exporter is not reachable"
 
       - alert: SyncthingDown
         expr: syncthing_up == 0
         for: 5m
+        labels:
+          severity: critical
         annotations:
           summary: "Syncthing API is not answering"
 
