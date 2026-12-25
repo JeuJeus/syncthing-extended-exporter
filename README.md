@@ -1,8 +1,51 @@
 # syncthing-extended-exporter
 
-A small Prometheus exporter for Syncthing, plus alert rules. It uses only the Python standard library.
+Get alerted when a device stops backing up to your Syncthing server.
 
-It reads Syncthing's REST API in the background, every 60 seconds by default, so a scrape returns immediately however slow Syncthing is to answer. The alerts fire when a device stops connecting, a folder falls behind or reports errors, or Syncthing itself is unreachable.
+## Why this exists
+
+Syncthing works well as a backup server for a family: everyone's phone and laptop syncs its folders to one machine at home. But the person running that server doesn't control those devices. A phone gets replaced, the battery optimiser kills the app, someone removes a folder, a laptop stays in a drawer. The backup stops, and usually nobody notices until the files are needed.
+
+Syncthing shows most of this in its GUI, but only if you go and look. This project turns it into alerts, using the Prometheus, Alertmanager and Grafana stack you may already run. Nothing has to be installed on the family's devices.
+
+## What you get alerted about
+
+| What went wrong | Fires after | Alert |
+|---|---|---|
+| A device has stopped connecting, or never has (devices you paused are ignored) | 7 days | `SyncthingDeviceNotSeen` |
+| A device no longer shares a folder with the server, or never accepted it | 1 hour | `SyncthingFolderNotShared` |
+| The server is still missing data from a folder | 24 hours | `SyncthingFolderBehind` |
+| A device is connected but stuck below 100% | 12 hours | `SyncthingDeviceOutOfSync` |
+| Files in a folder fail to sync | 30 minutes | `SyncthingFolderErrors` |
+| A folder has stopped with an error, such as a full disk or wrong permissions | 10 minutes | `SyncthingFolderErrorState` |
+| Syncthing reports system errors | 10 minutes | `SyncthingSystemErrors` |
+| Syncthing or the exporter can't be reached | 5 minutes | `SyncthingDown`, `SyncthingExporterDown` |
+
+The long delays are deliberate: phones and laptops are offline all the time, and that alone is not a problem. Adjust them in `syncthing_alerts.yml`.
+
+**What it can't see:** the alerts rely on what Syncthing knows. If a device connects normally but a directory was never added to Syncthing, or the app can't read it, the server has no way to tell that files are missing.
+
+## How it works
+
+```mermaid
+flowchart LR
+    D[Family devices] -->|sync| S[Syncthing server]
+    S -->|REST API| E[This exporter]
+    E -->|metrics| P[Prometheus + alert rules]
+    P -->|alerts| A[Alertmanager]
+    A --> N[Email, chat, push]
+    P --> G[Grafana dashboard]
+```
+
+This repository provides the exporter, the alert rules and the dashboard. You bring Syncthing, Prometheus, Alertmanager and, optionally, Grafana.
+
+The exporter uses only the Python standard library. It reads Syncthing's REST API in the background, every 60 seconds by default, so a scrape returns immediately however slow Syncthing is to answer.
+
+## Why not Syncthing's own metrics?
+
+Syncthing has a built-in [`/metrics` endpoint](https://docs.syncthing.net/users/metrics.html). It covers the server's side well: throughput, scans, folder state and which devices are connected right now. It does not say when a device was last seen, whether you paused it, how complete each device is per folder, or whether the device still shares the folder. The alerts above need those values, and this exporter reads them from the REST API.
+
+If you want performance metrics, use the built-in endpoint. The two work side by side.
 
 ## Files
 
@@ -12,7 +55,7 @@ It reads Syncthing's REST API in the background, every 60 seconds by default, so
 | `Dockerfile` | Image, published to `ghcr.io/jeujeus/syncthing-extended-exporter` |
 | `syncthing_alerts.yml` | Prometheus alert rules |
 | `grafana/syncthing-dashboard.json` | Grafana dashboard |
-| `docker-compose.snippet.yml` | Compose service and Prometheus scrape config |
+| `docker-compose.snippet.yml` | Compose service and Prometheus config |
 | `example.env` | Template for `.env` |
 | `tests/` | End-to-end test and alert rule tests |
 
@@ -21,7 +64,8 @@ It reads Syncthing's REST API in the background, every 60 seconds by default, so
 1. Copy `example.env` to `.env` and set `SYNCTHING_API_KEY` to the key from the Syncthing GUI (Actions → Settings → API Key).
 2. Add the service from `docker-compose.snippet.yml` to your compose file, on the same network as Syncthing and Prometheus.
 3. Load `syncthing_alerts.yml` in Prometheus and add the scrape job (60s interval).
-4. Optional: import `grafana/syncthing-dashboard.json` in Grafana (Dashboards → New → Import) and pick your Prometheus data source.
+4. Point Prometheus at your Alertmanager and give Alertmanager a [receiver](https://prometheus.io/docs/alerting/latest/configuration/), such as email or a chat webhook. Without this, alerts only show up in the Prometheus UI.
+5. Optional: import `grafana/syncthing-dashboard.json` in Grafana (Dashboards → New → Import) and pick your Prometheus data source.
 
 ## Dashboard
 
@@ -79,13 +123,3 @@ docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus t
 | `COLLECT_INTERVAL` | `60` | Seconds between background collections; `0` queries Syncthing on every scrape instead |
 
 With background collection, `/metrics` serves the result of the last collection, so values can be up to `COLLECT_INTERVAL` seconds old; `syncthing_exporter_last_collect_timestamp_seconds` says when it ran. Until the first collection finishes, `/metrics` waits up to `REQUEST_TIMEOUT` and then answers 503. Several Prometheus servers scraping the same exporter no longer multiply the load on Syncthing.
-
-## Alerts
-
-- **SyncthingDeviceNotSeen**: a device you haven't paused has not connected for 7 days
-- **SyncthingFolderBehind**: the server still needs data from a folder after 24h
-- **SyncthingDeviceOutOfSync**: a device is connected but stuck below 100% for 12h
-- **SyncthingFolderNotShared**: the remote side no longer shares the folder
-- **SyncthingFolderErrors** / **SyncthingFolderErrorState**: files fail to sync, or the folder is in error state
-- **SyncthingSystemErrors**: Syncthing reports system errors
-- **SyncthingDown** / **SyncthingExporterDown**: Syncthing or the exporter can't be reached

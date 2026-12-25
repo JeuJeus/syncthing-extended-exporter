@@ -2,6 +2,10 @@
 """
 Minimal Prometheus exporter for Syncthing. Python standard library only.
 
+Purpose: alert the operator of a Syncthing server when devices they don't
+control (e.g. the family's phones and laptops) stop backing up to it. The
+metrics feed the rules in syncthing_alerts.yml.
+
 It queries the Syncthing REST API in the background every COLLECT_INTERVAL
 seconds (or on every scrape, with COLLECT_INTERVAL=0) and exposes:
   - per remote device: connected, paused, last seen

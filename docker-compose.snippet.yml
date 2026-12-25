@@ -28,6 +28,11 @@ services:
 # rule_files:
 #   - /etc/prometheus/syncthing_alerts.yml
 #
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets: ["alertmanager:9093"]
+#
 # scrape_configs:
 #   - job_name: syncthing
 #     scrape_interval: 60s
