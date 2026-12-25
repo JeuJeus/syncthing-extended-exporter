@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from typing import Callable, Iterator, NamedTuple
+from typing import Any, Callable, Generator, NamedTuple
 
 # --- run parameters ----------------------------------------------------------
 
@@ -44,11 +44,15 @@ ST_USER = "1000:1000"  # the user Syncthing runs as inside its image
 HARDENED = ("--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--memory", "64m", "--pids-limit", "64")
 # Keep everything on the docker network and fast.
-ST_OPTIONS = {"globalAnnounceEnabled": False, "localAnnounceEnabled": False,
-              "relaysEnabled": False, "natEnabled": False, "urAccepted": -1,
-              "reconnectionIntervalS": 2}
+ST_OPTIONS: dict[str, bool | int] = {
+    "globalAnnounceEnabled": False, "localAnnounceEnabled": False,
+    "relaysEnabled": False, "natEnabled": False, "urAccepted": -1,
+    "reconnectionIntervalS": 2}
 PAYLOAD = "hello from st-b\n" * 1000
 DEVICE_ID = re.compile(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}")
+
+# A JSON object sent to or received from the Syncthing API; its values are not checked.
+Json = dict[str, Any]
 
 # --- generic helpers ---------------------------------------------------------
 
@@ -68,9 +72,10 @@ def succeeds(*args: str) -> bool:
     return subprocess.run(args, capture_output=True).returncode == 0
 
 
-def retry(fn: Callable, what: str, timeout: float = TIMEOUT):
+def retry[T](fn: Callable[[], T], what: str, timeout: float = TIMEOUT) -> T:
     """First truthy result of fn, retried until timeout; exceptions count as not yet."""
-    end, last = time.time() + timeout, None
+    end = time.time() + timeout
+    last: Exception | None = None
     while time.time() < end:
         try:
             if result := fn():
@@ -81,7 +86,7 @@ def retry(fn: Callable, what: str, timeout: float = TIMEOUT):
     raise RuntimeError(f"timed out waiting for {what}" + (f" (last error: {last})" if last else ""))
 
 
-def http(url: str, method: str = "GET", body=None, key: str = KEY) -> bytes:
+def http(url: str, method: str = "GET", body: object = None, key: str = KEY) -> bytes:
     data = body.encode() if isinstance(body, str) else (
         json.dumps(body).encode() if body is not None else None)
     req = urllib.request.Request(url, data=data, method=method,
@@ -131,7 +136,7 @@ def generate_ids(n: int) -> list[str]:
 
 
 @contextlib.contextmanager
-def docker_network() -> Iterator[None]:
+def docker_network() -> Generator[None, None, None]:
     """Private network; on exit all containers of this run and the network are removed."""
     sh("docker", "network", "create", RUN)
     try:
@@ -159,7 +164,7 @@ class Node(NamedTuple):
     id: str
 
 
-def st_api(node: Node, path: str, method: str = "GET", body=None):
+def st_api(node: Node, path: str, method: str = "GET", body: object = None) -> Any:
     raw = http(node.base + path, method, body)
     return json.loads(raw) if raw else None
 
@@ -170,11 +175,15 @@ def start_syncthing(short: str) -> None:
 
 def connect(short: str) -> Node:
     base = f"http://127.0.0.1:{host_port(short, 8384)}"
-    my_id = retry(lambda: json.loads(http(base + "/rest/system/status"))["myID"], f"{short} API")
+
+    def get_id() -> str:
+        return json.loads(http(base + "/rest/system/status"))["myID"]
+
+    my_id = retry(get_id, f"{short} API")
     return Node(short, base, my_id)
 
 
-def configure(node: Node, devices: list[dict], folders: list[dict]) -> None:
+def configure(node: Node, devices: list[Json], folders: list[Json]) -> None:
     # Syncthing 2 takes one device or folder per POST.
     st_api(node, "/rest/config/options", "PATCH", ST_OPTIONS)
     for d in devices:
@@ -183,19 +192,20 @@ def configure(node: Node, devices: list[dict], folders: list[dict]) -> None:
         st_api(node, "/rest/config/folders", "POST", f)
 
 
-def folder(fid: str, label: str, *device_ids: str) -> dict:
+def folder(fid: str, label: str, *device_ids: str) -> Json:
     return {"id": fid, "label": label, "path": f"/var/syncthing/{fid}",
             "devices": [{"deviceID": d} for d in device_ids], "rescanIntervalS": 5}
 
 
 # --- metrics -----------------------------------------------------------------
 
-Metrics = dict[tuple[str, frozenset], float]
+Series = tuple[str, frozenset[tuple[str, str]]]  # name, labels
+Metrics = dict[Series, float]
 LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})? (\S+)$")
 LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
 
-def parse_line(line: str) -> tuple[tuple[str, frozenset], float]:
+def parse_line(line: str) -> tuple[Series, float]:
     m = LINE.match(line)
     if not m:
         raise AssertionError(f"unparseable metrics line: {line!r}")
@@ -206,7 +216,7 @@ def parse_metrics(text: str) -> Metrics:
     return dict(parse_line(l) for l in text.splitlines() if l and not l.startswith("#"))
 
 
-def get(metrics: Metrics, metric: str, **labels) -> float:
+def get(metrics: Metrics, metric: str, **labels: str) -> float:
     """Value of the one series of `metric` whose labels include `labels`."""
     hits = [v for (n, lbl), v in metrics.items() if n == metric and labels.items() <= dict(lbl).items()]
     if len(hits) != 1:
@@ -218,7 +228,7 @@ def scrape(port: str) -> Metrics:
     return parse_metrics(http(f"http://127.0.0.1:{port}/metrics", key="").decode())
 
 
-def matches(expected: list[tuple[str, dict, float]]) -> Callable[[Metrics], Metrics]:
+def matches(expected: list[tuple[str, dict[str, str], float]]) -> Callable[[Metrics], Metrics]:
     """Returns the metrics if every (metric, labels, value) matches, else raises why not."""
     def check(m: Metrics) -> Metrics:
         for metric, labels, value in expected:
@@ -246,10 +256,10 @@ class Scene:
 def checks(s: Scene) -> list[Check]:
     m, a = s.metrics, s.a
 
-    def g(metric, **labels):
+    def g(metric: str, **labels: str) -> float:
         return get(m, metric, **labels)
 
-    def folder_state_total(fid):
+    def folder_state_total(fid: str) -> float:
         return sum(v for (n, lbl), v in m.items()
                    if n == "syncthing_folder_state" and ("folder", fid) in lbl)
 
