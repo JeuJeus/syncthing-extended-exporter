@@ -89,7 +89,7 @@ CI (`.github/workflows/docker.yml`) builds the image for `linux/amd64`, `linux/a
 Updates:
 
 - Dependabot (`.github/dependabot.yml`) opens weekly PRs for the Python base image (pinned by digest), the GitHub Actions (pinned to commit SHAs) and the type checker. When the build and tests pass, CI squash-merges the PR and publishes a new image from `main`.
-- GitHub does not let the built-in token merge changes to workflow files, so merging GitHub Actions updates automatically needs a fine-grained personal access token for this repository (Contents, Pull requests and Workflows: read and write), stored as the Dependabot secret `DEPENDABOT_MERGE_TOKEN`. Without it, those PRs wait for a manual merge.
+- GitHub does not allow the workflow to merge changes to workflow files, so PRs that update GitHub Actions wait for a manual merge.
 - A scheduled weekly rebuild applies Alpine security fixes that land before a new base image does.
 
 Hardening: the image runs as UID 65534, contains no pip or package manager, keeps its code read-only and works on a read-only root filesystem. `GET /healthz` answers without querying Syncthing and backs the image's `HEALTHCHECK`. The compose snippet also drops all capabilities and sets `no-new-privileges` and memory and process limits; the end-to-end test runs the exporter with the same restrictions.

@@ -114,25 +114,18 @@ jobs:
       pull-requests: write
       actions: write
     steps:
-      # GITHUB_TOKEN may not change workflow files, so merging GitHub Actions
-      # bumps needs the Dependabot secret DEPENDABOT_MERGE_TOKEN (see README).
-      # Without it, or if it has expired, PRs that cannot be merged get a
-      # comment and are left for a manual merge instead of failing the run.
+      # GITHUB_TOKEN may not change workflow files, so some PRs (mostly
+      # GitHub Actions bumps) cannot be merged here. Those get a comment and
+      # are left for a manual merge instead of failing the run.
       - name: Merge
         id: merge
         run: |
-          if [ -n "$MERGE_TOKEN" ] &&
-             out=$(GH_TOKEN="$MERGE_TOKEN" gh pr merge --squash --delete-branch "$PR_URL" 2>&1); then
-            # This merge triggers the push event, which publishes the image.
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if out=$(gh pr merge --squash --delete-branch "$PR_URL" 2>&1); then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "merged=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "::notice::Auto-merge not possible, left for manual merge: $out"
-          echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "merged=false" >> "$GITHUB_OUTPUT"
           marker="<!-- auto-merge-skipped -->"
           if ! gh pr view "$PR_URL" --json comments -q '.comments[].body' | grep -qF "$marker"; then
             gh pr comment "$PR_URL" --body "$marker
@@ -144,13 +137,12 @@ jobs:
           fi
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          MERGE_TOKEN: ${{ secrets.DEPENDABOT_MERGE_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # A merge made with GITHUB_TOKEN does not trigger the push event,
       # so start the publishing run on main explicitly.
       - name: Publish image from main
-        if: steps.merge.outputs.publish == 'true'
+        if: steps.merge.outputs.merged == 'true'
         run: gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref main
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
