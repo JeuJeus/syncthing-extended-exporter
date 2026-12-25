@@ -43,7 +43,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from typing import Callable, Iterable, Mapping, NamedTuple
+from types import FrameType
+from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
 # --- configuration -----------------------------------------------------------
 
@@ -102,21 +103,25 @@ FOLDER_STATES = ("idle", "scanning", "scan-waiting", "sync-waiting", "sync-prepa
 REMOTE_STATES = ("valid", "paused", "notSharing", "unknown")
 
 
+# A decoded JSON object from the Syncthing API; its values are not checked.
+Json = dict[str, Any]
+
+
 class Sample(NamedTuple):
     name: str
     value: float
     labels: tuple[tuple[str, str], ...] = ()
 
 
-def sample(name: str, value, /, **labels) -> Sample:
+def sample(name: str, value: float, /, **labels: str) -> Sample:
     return Sample(name, float(value), tuple(labels.items()))
 
 
-def flag(value) -> int:
+def flag(value: object) -> int:
     return 1 if value else 0
 
 
-def one_hot(name: str, active: str, states: Iterable[str], /, **labels) -> list[Sample]:
+def one_hot(name: str, active: str, states: Iterable[str], /, **labels: str) -> list[Sample]:
     """One series per possible state, 1 for the active one."""
     return [sample(name, flag(s == active), state=s, **labels) for s in states]
 
@@ -136,15 +141,15 @@ def parse_ts(s: str | None) -> float:
         return 0.0
 
 
-def device_names(devices: list[dict], my_id: str) -> dict[str, str]:
+def device_names(devices: list[Json], my_id: str) -> dict[str, str]:
     """Remote device ID -> display name (configured name or short ID)."""
     return {d["deviceID"]: d.get("name") or d["deviceID"][:7]
             for d in devices if d["deviceID"] != my_id}
 
 
-def device_samples(devices: list[dict], names: dict[str, str],
-                   connections: dict, stats: dict) -> list[Sample]:
-    def for_device(d: dict) -> list[Sample]:
+def device_samples(devices: list[Json], names: dict[str, str],
+                   connections: dict[str, Json], stats: dict[str, Json]) -> list[Sample]:
+    def for_device(d: Json) -> list[Sample]:
         did = d["deviceID"]
         labels = dict(device_id=did, name=names[did])
         return [
@@ -157,11 +162,11 @@ def device_samples(devices: list[dict], names: dict[str, str],
     return list(chain.from_iterable(for_device(d) for d in devices if d["deviceID"] in names))
 
 
-def folder_labels(folder: dict) -> dict[str, str]:
+def folder_labels(folder: Json) -> dict[str, str]:
     return dict(folder=folder["id"], folder_label=folder.get("label") or folder["id"])
 
 
-def folder_status_samples(status: dict, labels: dict) -> list[Sample]:
+def folder_status_samples(status: Json, labels: dict[str, str]) -> list[Sample]:
     return [
         *one_hot("syncthing_folder_state", status.get("state") or "unknown",
                  FOLDER_STATES, **labels),
@@ -172,7 +177,7 @@ def folder_status_samples(status: dict, labels: dict) -> list[Sample]:
     ]
 
 
-def completion_samples(completion: dict, labels: dict) -> list[Sample]:
+def completion_samples(completion: Json, labels: dict[str, str]) -> list[Sample]:
     return [
         sample("syncthing_device_folder_completion_percent",
                completion.get("completion", 0), **labels),
@@ -210,7 +215,7 @@ def render(samples: Iterable[Sample]) -> str:
 
 # --- I/O: Syncthing API ------------------------------------------------------
 
-Api = Callable[..., object]
+Api = Callable[..., Any]
 
 
 def make_api(cfg: Config) -> Api:
@@ -219,7 +224,7 @@ def make_api(cfg: Config) -> Api:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
 
-    def api(path: str, **params):
+    def api(path: str, **params: str) -> Any:
         query = "?" + urllib.parse.urlencode(params) if params else ""
         req = urllib.request.Request(cfg.url + path + query, headers={"X-API-Key": cfg.api_key})
         with urllib.request.urlopen(req, timeout=cfg.timeout, context=ctx) as r:
@@ -243,7 +248,7 @@ def attempt(what: str, fn: Callable[[], list[Sample]]) -> list[Sample]:
 Task = Callable[[], list[Sample]]
 
 
-def folder_tasks(api: Api, folder: dict, my_id: str, names: dict[str, str]) -> list[Task]:
+def folder_tasks(api: Api, folder: Json, my_id: str, names: dict[str, str]) -> list[Task]:
     """The work for one folder as independent tasks: one status call, one
     completion call per remote device. Each task never raises."""
     labels = folder_labels(folder)
@@ -261,25 +266,29 @@ def folder_tasks(api: Api, folder: dict, my_id: str, names: dict[str, str]) -> l
             api("/rest/db/completion", folder=fid, device=did),
             dict(device_id=did, name=names.get(did, did[:7]), **labels)))
 
-    remote = [d["deviceID"] for d in folder.get("devices", []) if d["deviceID"] != my_id]
+    remote: list[str] = [d["deviceID"] for d in folder.get("devices", []) if d["deviceID"] != my_id]
     return [status, *map(completion, remote)]
 
 
 def run_parallel(tasks: list[Task], workers: int) -> list[Sample]:
     """Results of all tasks, in task order, with at most `workers` running at once."""
+    def run(task: Task) -> list[Sample]:
+        return task()
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(chain.from_iterable(pool.map(lambda task: task(), tasks)))
+        return list(chain.from_iterable(pool.map(run, tasks)))
 
 
 def collect(api: Api, parallel: int = 1) -> list[Sample]:
     start = time.time()
     try:
-        my_id = api("/rest/system/status")["myID"]
-        devices = api("/rest/config/devices")
-        folders = api("/rest/config/folders")
-        connections = api("/rest/system/connections").get("connections", {})
-        stats = api("/rest/stats/device") or {}
-        errors = (api("/rest/system/error") or {}).get("errors") or []
+        my_id: str = api("/rest/system/status")["myID"]
+        devices: list[Json] = api("/rest/config/devices")
+        folders: list[Json] = api("/rest/config/folders")
+        connections: dict[str, Json] = api("/rest/system/connections").get("connections", {})
+        stats: dict[str, Json] = api("/rest/stats/device") or {}
+        error_list: Json = api("/rest/system/error") or {}
+        errors: list[Json] = error_list.get("errors") or []
     except Exception as e:  # noqa: BLE001
         log(f"scrape failed: {e}")
         return [sample("syncthing_up", 0)]
@@ -342,7 +351,7 @@ METRICS_TYPE = {"Content-Type": "text/plain; version=0.0.4"}
 
 def make_handler(routes: Mapping[str, Callable[[], Response]]) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_GET(self) -> None:
             route = routes.get(self.path.split("?")[0], lambda: (404, {}, b""))
             code, headers, body = route()
             self.send_response(code)
@@ -351,7 +360,7 @@ def make_handler(routes: Mapping[str, Callable[[], Response]]) -> type[BaseHTTPR
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
     return Handler
 
@@ -376,12 +385,16 @@ def routes(metrics: Callable[[], Response]) -> dict[str, Callable[[], Response]]
     }
 
 
+def exit_on_signal(_signum: int, _frame: FrameType | None) -> None:
+    sys.exit(0)
+
+
 def main() -> None:
     cfg = load_config(os.environ)
     if not cfg.api_key:
         sys.exit("SYNCTHING_API_KEY is not set")
     # As PID 1 in a container, SIGTERM is ignored unless handled.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGTERM, exit_on_signal)
     api = make_api(cfg)
 
     def collect_now() -> list[Sample]:
