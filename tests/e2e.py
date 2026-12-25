@@ -30,7 +30,13 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Generator, NamedTuple
+from pathlib import Path
+from types import UnionType
+from typing import (Any, Callable, Generator, NamedTuple, cast, get_args, get_origin,
+                    get_type_hints, is_typeddict)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import syncthing_exporter as exporter
 
 # --- run parameters ----------------------------------------------------------
 
@@ -238,6 +244,55 @@ def matches(expected: list[tuple[str, dict[str, str], float]]) -> Callable[[Metr
     return check
 
 
+# --- API response types ------------------------------------------------------
+
+
+def mismatches(value: Any, expected: Any, path: str = "response") -> list[str]:
+    """Where a decoded JSON value differs from a type. Handles what the exporter's
+    response types use: TypedDict, dict[str, X], list[X], unions and plain types.
+    Extra keys are fine; the types only list what the exporter reads."""
+    origin, args = get_origin(expected), get_args(expected)
+    if is_typeddict(expected):
+        if not isinstance(value, dict):
+            return [f"{path} is {value!r}, want an object"]
+        return [m for key, hint in get_type_hints(expected).items()
+                for m in (mismatches(value[key], hint, f"{path}.{key}") if key in value
+                          else [f"{path}.{key} is missing"])]
+    if origin is UnionType:
+        options = [mismatches(value, option, path) for option in args]
+        return [] if [] in options else max(options, key=len)
+    if origin is dict and isinstance(value, dict):
+        items = cast(dict[str, Any], value)
+        return [m for k, v in items.items() for m in mismatches(v, args[1], f"{path}[{k!r}]")]
+    if origin is list and isinstance(value, list):
+        entries = cast(list[Any], value)
+        return [m for i, v in enumerate(entries) for m in mismatches(v, args[0], f"{path}[{i}]")]
+    # JSON has one number type, and in Python a bool is an int.
+    allowed = (int, float) if expected is float else (origin or expected,)
+    return [] if type(value) in allowed else [f"{path} is {value!r}, want {expected}"]
+
+
+def response_matches(api: exporter.Api, method: str, *args: str) -> bool:
+    """Calls a method of the exporter's API client and compares the real
+    response with the declared return type."""
+    call = getattr(api, method)
+    if found := mismatches(call(*args), get_type_hints(call)["return"]):
+        raise AssertionError("; ".join(found))
+    return True
+
+
+def api_checks(node: Node, folder_id: str, device_id: str) -> list["Check"]:
+    """One check per method of the client, so new methods are covered as well."""
+    api = exporter.make_api(exporter.load_config(
+        {"SYNCTHING_URL": node.base, "SYNCTHING_API_KEY": KEY}))
+    args = {"folder_status": (folder_id,), "completion": (folder_id, device_id)}
+
+    def check(method: str) -> Check:
+        return (f"API response type: {method}",
+                lambda: response_matches(api, method, *args.get(method, ())))
+    return [check(name) for name in vars(exporter.Api) if not name.startswith("_")]
+
+
 # --- checks ------------------------------------------------------------------
 
 Check = tuple[str, Callable[[], bool]]
@@ -246,6 +301,7 @@ Check = tuple[str, Callable[[], bool]]
 @dataclass(frozen=True)
 class Scene:
     a: Node
+    b: Node
     port: str
     port_down: str
     metrics: Metrics
@@ -264,6 +320,7 @@ def checks(s: Scene) -> list[Check]:
                    if n == "syncthing_folder_state" and ("folder", fid) in lbl)
 
     return [
+        *api_checks(a, "shared", s.b.id),
         ("syncthing_up is 1", lambda: g("syncthing_up") == 1),
         ("system errors counted",
          lambda: g("syncthing_system_errors") == len(st_api(a, "/rest/system/error")["errors"])
@@ -407,7 +464,7 @@ def build_scene() -> Scene:
     metrics = retry(lambda: settled(scrape(port)), "exporter to report st-a and st-b in sync")
     metrics_down = retry(lambda: scrape(port_down), "exporter-down to answer")
     metrics_scrape = retry(lambda: scrape(port_scrape), "exporter-scrape to answer")
-    return Scene(a, port, port_down, metrics, metrics_down, metrics_scrape)
+    return Scene(a, b, port, port_down, metrics, metrics_down, metrics_scrape)
 
 
 def main() -> None:

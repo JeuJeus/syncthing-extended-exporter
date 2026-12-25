@@ -102,7 +102,7 @@ docker run -d -p 9984:9984 --read-only --cap-drop ALL --security-opt no-new-priv
 
 All of these run in CI on every build. Locally the first two need Docker, and the end-to-end test also needs Python 3.12 or newer. The type check needs Node.js.
 
-- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. Takes about 10 seconds.
+- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. It also compares the real response of every Syncthing API call the exporter makes with the type declared for it, so a change in Syncthing's API fails the test. Takes about 10 seconds.
 - `tests/alerts_test.yml`: `promtool` unit tests that feed made-up metrics into `syncthing_alerts.yml` and check which alerts fire, and when.
 - Type check: Pyright in strict mode, configured in `pyrightconfig.json`. Pylance in VS Code uses the same file.
 
