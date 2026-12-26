@@ -272,7 +272,7 @@ def mismatches(value: Any, expected: Any, path: str = "response") -> list[str]:
     return [] if type(value) in allowed else [f"{path} is {value!r}, want {expected}"]
 
 
-def response_matches(api: exporter.Api, method: str, *args: str) -> bool:
+def response_matches(api: exporter.Api, method: str, *args: str | int) -> bool:
     """Calls a method of the exporter's API client and compares the real
     response with the declared return type."""
     call = getattr(api, method)
@@ -285,12 +285,75 @@ def api_checks(node: Node, folder_id: str, device_id: str) -> list["Check"]:
     """One check per method of the client, so new methods are covered as well."""
     api = exporter.make_api(exporter.load_config(
         {"SYNCTHING_URL": node.base, "SYNCTHING_API_KEY": KEY}))
-    args = {"folder_status": (folder_id,), "completion": (folder_id, device_id)}
+    args: dict[str, tuple[str | int, ...]] = {
+        "folder_status": (folder_id,), "completion": (folder_id, device_id),
+        "completion_events": (0,)}
 
     def check(method: str) -> Check:
         return (f"API response type: {method}",
                 lambda: response_matches(api, method, *args.get(method, ())))
     return [check(name) for name in vars(exporter.Api) if not name.startswith("_")]
+
+
+# --- completion from events --------------------------------------------------
+
+
+def quiet_collection_asks_nothing(node: Node) -> bool:
+    """With nothing going on, a collection makes no completion call and still
+    reports what Syncthing answers when asked directly."""
+    api = exporter.make_api(exporter.load_config(
+        {"SYNCTHING_URL": node.base, "SYNCTHING_API_KEY": KEY}))
+    asked: list[tuple[str, str]] = []
+    ask = api.completion
+
+    def counted(folder: str, device: str) -> exporter.Completion:
+        asked.append((folder, device))
+        return ask(folder, device)
+    api.completion = counted
+    completions = exporter.Completions(api, 3600)
+
+    def completion_samples(source: exporter.Completions) -> list[exporter.Sample]:
+        return [s for s in exporter.collect(api, source)
+                if s.name.startswith("syncthing_device_folder_")]
+
+    def quiet() -> bool:
+        asked.clear()
+        kept = completion_samples(completions)
+        return not asked and kept == completion_samples(exporter.Completions(api, 0)) != []
+    completion_samples(completions)
+    return retry(quiet, "a collection without completion calls", 30)
+
+
+def set_shared_with(node: Node, folder_id: str, *device_ids: str) -> None:
+    st_api(node, f"/rest/config/folders/{folder_id}", "PATCH",
+           {"devices": [{"deviceID": d} for d in device_ids]})
+
+
+def reports_share(port: str, state: str) -> bool:
+    """The exporter shows st-b in this state for folder "shared", long before
+    the hourly refresh."""
+    reported = matches([("syncthing_device_folder_remote_state",
+                         dict(name="st-b", folder="shared", state=state), 1)])
+    return bool(retry(lambda: reported(scrape(port)), f"st-b to be {state}", 30))
+
+
+def notices_unsharing(s: "Scene") -> bool:
+    set_shared_with(s.b, "shared", s.b.id)
+    noticed = reports_share(s.port, "notSharing")
+    set_shared_with(s.b, "shared", s.b.id, s.a.id)
+    return noticed and reports_share(s.port, "valid")
+
+
+def notices_unsharing_after_restart(s: "Scene") -> bool:
+    sh("docker", "restart", "-t", "5", container("st-a"))
+    restarted = time.time()
+
+    def reconnected() -> bool:
+        m = scrape(s.port)
+        return (get(m, "syncthing_exporter_last_collect_timestamp_seconds") > restarted + 1
+                and get(m, "syncthing_device_connected", name="st-b") == 1)
+    return (retry(reconnected, "st-b to reconnect", 30)
+            and reports_share(s.port, "valid") and notices_unsharing(s))
 
 
 # --- checks ------------------------------------------------------------------
@@ -380,6 +443,9 @@ def checks(s: Scene) -> list[Check]:
         ("unreachable Syncthing exports nothing else",
          lambda: {n for n, _ in s.metrics_down}
          == {"syncthing_up", "syncthing_exporter_last_collect_timestamp_seconds"}),
+        ("quiet collection makes no completion calls", lambda: quiet_collection_asks_nothing(a)),
+        ("peer that stops sharing is noticed", lambda: notices_unsharing(s)),
+        ("and also after Syncthing restarts", lambda: notices_unsharing_after_restart(s)),
         ("unknown path is 404", lambda: status(f"http://127.0.0.1:{s.port}/") == 404),
         ("/healthz is 200", lambda: status(f"http://127.0.0.1:{s.port_down}/healthz") == 200),
         ("container healthcheck reports healthy",

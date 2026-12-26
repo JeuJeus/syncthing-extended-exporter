@@ -23,6 +23,9 @@ Configuration (environment variables):
   MAX_PARALLEL_REQUESTS  per-folder API calls in flight at once, default 4
   COLLECT_INTERVAL     seconds between background collections, default 60;
                        0 queries Syncthing on every scrape instead
+  COMPLETION_REFRESH_INTERVAL  seconds between full completion queries, default
+                       3600; in between, completion comes from Syncthing's
+                       events. 0 queries it on every collection instead
 
 Structure: fetch raw API data (the only I/O), turn it into Samples with pure
 functions, render the Samples as Prometheus text.
@@ -59,6 +62,7 @@ class Config:
     timeout: float
     parallel: int
     interval: float
+    refresh: float
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -71,6 +75,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         timeout=float(env.get("REQUEST_TIMEOUT", "10")),
         parallel=max(int(env.get("MAX_PARALLEL_REQUESTS", "4")), 1),
         interval=max(float(env.get("COLLECT_INTERVAL", "60")), 0.0),
+        refresh=max(float(env.get("COMPLETION_REFRESH_INTERVAL", "3600")), 0.0),
     )
 
 
@@ -83,6 +88,7 @@ def load_config(env: Mapping[str, str]) -> Config:
 
 class SystemStatus(TypedDict):
     myID: str
+    startTime: str
 
 
 class DeviceConfig(TypedDict):
@@ -137,6 +143,16 @@ class Completion(TypedDict):
     needItems: int
     needDeletes: int
     remoteState: str
+
+
+class FolderCompletion(Completion):
+    folder: str
+    device: str
+
+
+class CompletionEvent(TypedDict):
+    id: int  # counts up by 1 from 1, restarts with Syncthing
+    data: FolderCompletion
 
 
 # --- metric model ------------------------------------------------------------
@@ -309,6 +325,10 @@ class Api:
     def completion(self, folder: str, device: str) -> Completion:
         return self._get("/rest/db/completion", folder=folder, device=device)
 
+    def completion_events(self, since: int) -> list[CompletionEvent]:
+        """Buffered events with an ID above `since`, without waiting for new ones."""
+        return self._get("/rest/events", events="FolderCompletion", since=str(since), timeout="0")
+
 
 def make_api(cfg: Config) -> Api:
     ctx = ssl.create_default_context()
@@ -337,13 +357,91 @@ def attempt(what: str, fn: Callable[[], list[Sample]]) -> list[Sample]:
         return []
 
 
+# --- completion, kept up to date by events -----------------------------------
+
+Share = tuple[str, str]  # folder ID, device ID
+
+
+class Completions:
+    """Completion per folder and device. Asking Syncthing for it is expensive:
+    it compares the device's index with every file in the folder. Syncthing
+    also publishes it as an event whenever it changes, so this keeps the last
+    value and only asks when there is none it can trust."""
+
+    def __init__(self, api: Api, refresh: float, clock: Callable[[], float] = time.monotonic):
+        self._api, self._refresh, self._clock = api, refresh, clock
+        self._lock = threading.Lock()  # scrapes can overlap with COLLECT_INTERVAL=0
+        self._known: dict[Share, Completion] = {}
+        self._connected: dict[str, bool] = {}
+        self._start_time: str | None = None  # of the Syncthing process
+        self._last_event = 0
+        self._refreshed = 0.0
+        self._version = 0  # changes with every update
+
+    def update(self, start_time: str | None, connected: dict[str, bool],
+               shares: set[Share]) -> None:
+        """Applies new events and forgets what can no longer be trusted.
+        Call once per collection, before `get`."""
+        if not self._refresh:
+            return
+        with self._lock:
+            self._version += 1
+            if not self._apply_events(start_time) or self._refresh_due():
+                self._known.clear()
+                self._refreshed = self._clock()
+            # No event is guaranteed when a device disconnects.
+            self._known = {
+                (fid, did): c for (fid, did), c in self._known.items()
+                if (fid, did) in shares and connected.get(did) == self._connected.get(did)}
+            self._connected = connected
+
+    def _refresh_due(self) -> bool:
+        return self._clock() - self._refreshed >= self._refresh
+
+    def _apply_events(self, start_time: str | None) -> bool:
+        """False if events may have been missed."""
+        same_process = start_time is not None and start_time == self._start_time
+        since = self._last_event if same_process else 0
+        try:
+            events = self._api.completion_events(since) or []
+        except Exception as e:  # noqa: BLE001
+            log(f"completion events: {e}")
+            self._start_time = None  # start over next time
+            return False
+        self._start_time = start_time
+        self._last_event = events[-1]["id"] if events else since
+        # Syncthing only buffers the latest events; a gap means some are lost.
+        if not same_process or self._last_event != since + len(events):
+            return False
+        for event in events:
+            data = event["data"]
+            self._known[data["folder"], data["device"]] = data
+        return True
+
+    def get(self, folder: str, device: str) -> Completion:
+        with self._lock:
+            known, version = self._known.get((folder, device)), self._version
+        if known is not None:
+            return known
+        completion = self._api.completion(folder, device)
+        with self._lock:
+            # An overlapping scrape may have seen a newer event in the meantime.
+            if self._refresh and version == self._version:
+                self._known[folder, device] = completion
+        return completion
+
+
 Task = Callable[[], list[Sample]]
 
 
-def folder_tasks(api: Api, folder: FolderConfig, my_id: str,
+def remote_devices(folder: FolderConfig, my_id: str) -> list[str]:
+    return [d["deviceID"] for d in folder.get("devices", []) if d["deviceID"] != my_id]
+
+
+def folder_tasks(api: Api, completions: Completions, folder: FolderConfig, my_id: str,
                  names: dict[str, str]) -> list[Task]:
-    """The work for one folder as independent tasks: one status call, one
-    completion call per remote device. Each task never raises."""
+    """The work for one folder as independent tasks: its status, and its
+    completion per remote device. Each task never raises."""
     labels = folder_labels(folder)
     paused = sample("syncthing_folder_paused", flag(folder.get("paused")), **labels)
     if folder.get("paused"):
@@ -356,11 +454,10 @@ def folder_tasks(api: Api, folder: FolderConfig, my_id: str,
 
     def completion(did: str) -> Task:
         return lambda: attempt(f"completion {fid}/{did[:7]}", lambda: completion_samples(
-            api.completion(fid, did),
+            completions.get(fid, did),
             dict(device_id=did, name=names.get(did, did[:7]), **labels)))
 
-    remote = [d["deviceID"] for d in folder.get("devices", []) if d["deviceID"] != my_id]
-    return [status, *map(completion, remote)]
+    return [status, *map(completion, remote_devices(folder, my_id))]
 
 
 def run_parallel(tasks: list[Task], workers: int) -> list[Sample]:
@@ -372,10 +469,11 @@ def run_parallel(tasks: list[Task], workers: int) -> list[Sample]:
         return list(chain.from_iterable(pool.map(run, tasks)))
 
 
-def collect(api: Api, parallel: int = 1) -> list[Sample]:
+def collect(api: Api, completions: Completions, parallel: int = 1) -> list[Sample]:
     start = time.time()
     try:
-        my_id = api.system_status()["myID"]
+        system = api.system_status()
+        my_id = system["myID"]
         devices = api.devices()
         folders = api.folders()
         connections = api.connections().get("connections", {})
@@ -386,7 +484,13 @@ def collect(api: Api, parallel: int = 1) -> list[Sample]:
         return [sample("syncthing_up", 0)]
 
     names = device_names(devices, my_id)
-    tasks = list(chain.from_iterable(folder_tasks(api, f, my_id, names) for f in folders))
+    completions.update(
+        system.get("startTime"),
+        {did: bool(c.get("connected")) for did, c in connections.items()},
+        {(f["id"], did) for f in folders if not f.get("paused")
+         for did in remote_devices(f, my_id)})
+    tasks = list(chain.from_iterable(
+        folder_tasks(api, completions, f, my_id, names) for f in folders))
     return [
         sample("syncthing_up", 1),
         sample("syncthing_system_errors", len(errors)),
@@ -488,9 +592,10 @@ def main() -> None:
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, exit_on_signal)
     api = make_api(cfg)
+    completions = Completions(api, cfg.refresh)
 
     def collect_now() -> list[Sample]:
-        return collect(api, cfg.parallel)
+        return collect(api, completions, cfg.parallel)
 
     if cfg.interval:
         metrics = from_collector(Collector(collect_now, cfg.interval).start(), cfg.timeout)
