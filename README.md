@@ -41,6 +41,8 @@ This repository provides the exporter, the alert rules and the dashboard. You br
 
 The exporter uses only the Python standard library. It reads Syncthing's REST API in the background, every 60 seconds by default, so a scrape returns immediately however slow Syncthing is to answer.
 
+Asking Syncthing how complete a device is takes seconds for folders with hundreds of thousands of files. The exporter therefore asks once and then follows Syncthing's `FolderCompletion` events. It asks again when a device connects or disconnects, when Syncthing restarts or events were missed, and once an hour as a safety net.
+
 ## Why not Syncthing's own metrics?
 
 Syncthing has a built-in [`/metrics` endpoint](https://docs.syncthing.net/users/metrics.html). It covers the server's side well: throughput, scans, folder state and which devices are connected right now. It does not say when a device was last seen, whether you paused it, how complete each device is per folder, or whether the device still shares the folder. The alerts above need those values, and this exporter reads them from the REST API.
@@ -57,7 +59,7 @@ If you want performance metrics, use the built-in endpoint. The two work side by
 | `grafana/syncthing-dashboard.json` | Grafana dashboard |
 | `docker-compose.snippet.yml` | Compose service and Prometheus config |
 | `example.env` | Template for `.env` |
-| `tests/` | End-to-end test and alert rule tests |
+| `tests/` | End-to-end test, unit tests and alert rule tests |
 | `pyrightconfig.json`, `package.json` | Strict type checking for the Python files (development only) |
 
 ## Setup
@@ -102,15 +104,18 @@ docker run -d -p 9984:9984 --read-only --cap-drop ALL --security-opt no-new-priv
 
 ## Tests
 
-All of these run in CI on every build. Locally the first two need Docker, and the end-to-end test also needs Python 3.12 or newer. The type check needs Node.js.
+All of these run in CI on every build. Locally the end-to-end and alert rule tests need Docker, and the Python tests need Python 3.12 or newer. The type check needs Node.js.
 
-- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. It also compares the real response of every Syncthing API call the exporter makes with the type declared for it, so a change in Syncthing's API fails the test. Takes about 10 seconds.
+- `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. It also compares the real response of every Syncthing API call the exporter makes with the type declared for it, so a change in Syncthing's API fails the test. Finally it checks that a quiet collection makes no completion calls, and that a peer that stops sharing a folder is noticed, also after Syncthing restarts. Takes about 20 seconds.
+- `tests/completions_test.py`: unit tests for when the exporter trusts events and when it asks Syncthing again.
 - `tests/alerts_test.yml`: `promtool` unit tests that feed made-up metrics into `syncthing_alerts.yml` and check which alerts fire, and when.
 - Type check: Pyright in strict mode, configured in `pyrightconfig.json`. Pylance in VS Code uses the same file.
 
 ```sh
 docker build -t syncthing-extended-exporter:test .
 python3 tests/e2e.py syncthing-extended-exporter:test
+
+python3 tests/completions_test.py
 
 docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus test rules alerts_test.yml
 
@@ -128,5 +133,6 @@ npm ci && npx pyright
 | `REQUEST_TIMEOUT` | `10` | Seconds per API call |
 | `MAX_PARALLEL_REQUESTS` | `4` | Per-folder API calls (folder status, device completion) in flight at once; `1` runs them one by one |
 | `COLLECT_INTERVAL` | `60` | Seconds between background collections; `0` queries Syncthing on every scrape instead |
+| `COMPLETION_REFRESH_INTERVAL` | `3600` | Seconds between full completion queries, with events in between; `0` queries completion on every collection, which is expensive for large folders |
 
 With background collection, `/metrics` serves the result of the last collection, so values can be up to `COLLECT_INTERVAL` seconds old; `syncthing_exporter_last_collect_timestamp_seconds` says when it ran. Until the first collection finishes, `/metrics` waits up to `REQUEST_TIMEOUT` and then answers 503. Several Prometheus servers scraping the same exporter no longer multiply the load on Syncthing.
