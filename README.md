@@ -20,6 +20,7 @@ Syncthing shows most of this in its GUI, but only if you go and look. This proje
 | A folder has stopped with an error, such as a full disk or wrong permissions | 10 minutes | `SyncthingFolderErrorState` |
 | Syncthing reports system errors | 10 minutes | `SyncthingSystemErrors` |
 | Syncthing or the exporter can't be reached | 5 minutes | `SyncthingDown`, `SyncthingExporterDown` |
+| The exporter keeps answering but its data stopped updating | 15 minutes | `SyncthingExporterStale` |
 
 The long delays are deliberate: phones and laptops are offline all the time, and that alone is not a problem. Adjust them in `syncthing_alerts.yml`.
 
@@ -132,7 +133,7 @@ npm ci && npx pyright
 | `LISTEN_ADDR` / `LISTEN_PORT` | `0.0.0.0` / `9984` | Exporter address |
 | `REQUEST_TIMEOUT` | `10` | Seconds per API call |
 | `MAX_PARALLEL_REQUESTS` | `4` | Per-folder API calls (folder status, device completion) in flight at once; `1` runs them one by one |
-| `COLLECT_INTERVAL` | `60` | Seconds between background collections; `0` queries Syncthing on every scrape instead |
+| `COLLECT_INTERVAL` | `60` | Seconds between background collections; `0` queries Syncthing on every scrape instead. `SyncthingExporterStale` fires after 10 minutes without one, so raise its threshold if you set this near that |
 | `COMPLETION_REFRESH_INTERVAL` | `3600` | Seconds between full completion queries, with events in between; `0` queries completion on every collection, which is expensive for large folders |
 
 With background collection, `/metrics` serves the result of the last collection, so values can be up to `COLLECT_INTERVAL` seconds old; `syncthing_exporter_last_collect_timestamp_seconds` says when it ran. Until the first collection finishes, `/metrics` waits up to `REQUEST_TIMEOUT` and then answers 503. Several Prometheus servers scraping the same exporter no longer multiply the load on Syncthing.
