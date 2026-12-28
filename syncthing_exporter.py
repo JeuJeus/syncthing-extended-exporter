@@ -348,11 +348,13 @@ def make_api(cfg: Config) -> Api:
     idle: list[http.client.HTTPConnection] = []  # at most cfg.parallel kept
     lock = threading.Lock()
 
+    # An explicit port: given none, http.client reads one from an IPv6 host.
+    host, port = url.hostname, url.port or (443 if url.scheme == "https" else 80)
+
     def connect() -> http.client.HTTPConnection:
         if url.scheme == "https":
-            return http.client.HTTPSConnection(url.hostname or "", url.port,
-                                               timeout=cfg.timeout, context=ctx)
-        return http.client.HTTPConnection(url.hostname or "", url.port, timeout=cfg.timeout)
+            return http.client.HTTPSConnection(host, port, timeout=cfg.timeout, context=ctx)
+        return http.client.HTTPConnection(host, port, timeout=cfg.timeout)
 
     def request(conn: http.client.HTTPConnection, target: str) -> Any:
         conn.request("GET", target, headers={"X-API-Key": cfg.api_key})
@@ -384,7 +386,7 @@ def make_api(cfg: Config) -> Api:
         if reused is not None:
             try:
                 return on(reused, target)
-            except (ConnectionError, http.client.HTTPException):
+            except (ConnectionError, ssl.SSLError, http.client.HTTPException):
                 pass  # Syncthing may have closed it while idle; a fresh one decides
         return on(connect(), target)
     return Api(get)
