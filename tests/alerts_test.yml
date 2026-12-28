@@ -140,3 +140,22 @@ tests:
           - exp_labels: {severity: warning, device_id: B, name: laptop, folder: f, folder_label: Photos}
             exp_annotations:
               summary: "laptop is at 50.0% on Photos for 12h while connected"
+
+  # The collection timestamp stops moving at 10m on one exporter and keeps
+  # advancing (value = time of collection) on the other.
+  - interval: 1m
+    input_series:
+      - series: 'syncthing_exporter_last_collect_timestamp_seconds{instance="stuck:9984"}'
+        values: '0+60x10 600x30'
+      - series: 'syncthing_exporter_last_collect_timestamp_seconds{instance="fine:9984"}'
+        values: '0+60x40'
+    alert_rule_test:
+      # 10 minutes stale from 20m, then for: 5m.
+      - eval_time: 25m
+        alertname: SyncthingExporterStale
+      - eval_time: 27m
+        alertname: SyncthingExporterStale
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "stuck:9984"}
+            exp_annotations:
+              summary: "Syncthing exporter is serving stale data (last collection 17m 0s ago)"

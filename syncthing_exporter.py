@@ -14,7 +14,7 @@ seconds (or on every scrape, with COLLECT_INTERVAL=0) and exposes:
   - global: Syncthing reachable, number of system errors
 
 Configuration (environment variables):
-  SYNCTHING_URL        default http://syncthing:8384
+  SYNCTHING_URL        default http://syncthing:8384; redirects are not followed
   SYNCTHING_API_KEY    required (Syncthing GUI -> Actions -> Settings -> API Key)
   SYNCTHING_INSECURE   "1" to skip TLS verification (self-signed GUI cert)
   LISTEN_ADDR          default 0.0.0.0
@@ -31,6 +31,7 @@ Structure: fetch raw API data (the only I/O), turn it into Samples with pure
 functions, render the Samples as Prometheus text.
 """
 
+import http.client
 import json
 import os
 import re
@@ -40,7 +41,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -330,17 +330,65 @@ class Api:
         return self._get("/rest/events", events="FolderCompletion", since=str(since), timeout="0")
 
 
+class ApiError(Exception):
+    pass
+
+
 def make_api(cfg: Config) -> Api:
+    """Keeps connections open between calls: a new one per call, with its TLS
+    handshake, costs Syncthing more than most of the calls themselves.
+    Redirects are not followed, so the API key only ever goes to cfg.url."""
+    url = urllib.parse.urlsplit(cfg.url)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError(f"SYNCTHING_URL must be http:// or https://host[:port]: {cfg.url}")
     ctx = ssl.create_default_context()
     if cfg.insecure:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+    idle: list[http.client.HTTPConnection] = []  # at most cfg.parallel kept
+    lock = threading.Lock()
+
+    # An explicit port: given none, http.client reads one from an IPv6 host.
+    host, port = url.hostname, url.port or (443 if url.scheme == "https" else 80)
+
+    def connect() -> http.client.HTTPConnection:
+        if url.scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=cfg.timeout, context=ctx)
+        return http.client.HTTPConnection(host, port, timeout=cfg.timeout)
+
+    def request(conn: http.client.HTTPConnection, target: str) -> Any:
+        conn.request("GET", target, headers={"X-API-Key": cfg.api_key})
+        r = conn.getresponse()
+        body = r.read()
+        if r.status != 200:
+            where = f" to {r.getheader('Location')}" if 300 <= r.status < 400 else ""
+            raise ApiError(f"HTTP {r.status} {r.reason}{where}")
+        return json.loads(body or b"null")
+
+    def on(conn: http.client.HTTPConnection, target: str) -> Any:
+        """The answer, after which conn is idle again, or closed if there are enough."""
+        try:
+            result = request(conn, target)
+        except BaseException:
+            conn.close()
+            raise
+        with lock:
+            if len(idle) < cfg.parallel:
+                idle.append(conn)
+                return result
+        conn.close()
+        return result
 
     def get(path: str, **params: str) -> Any:
-        query = "?" + urllib.parse.urlencode(params) if params else ""
-        req = urllib.request.Request(cfg.url + path + query, headers={"X-API-Key": cfg.api_key})
-        with urllib.request.urlopen(req, timeout=cfg.timeout, context=ctx) as r:
-            return json.loads(r.read() or b"null")
+        target = url.path + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        with lock:
+            reused = idle.pop() if idle else None
+        if reused is not None:
+            try:
+                return on(reused, target)
+            except (ConnectionError, ssl.SSLError, http.client.HTTPException):
+                pass  # Syncthing may have closed it while idle; a fresh one decides
+        return on(connect(), target)
     return Api(get)
 
 
@@ -523,14 +571,16 @@ class Collector:
             time.sleep(max(self._interval - (time.monotonic() - start), 0))
 
     def run_once(self) -> None:
+        # Nothing may escape: a dead thread would keep serving the last result,
+        # syncthing_up 1 included, and silence every alert.
         try:
             samples = self._collect()
+            self._latest = render(
+                [*samples, sample("syncthing_exporter_last_collect_timestamp_seconds", time.time())]
+            ).encode()
         except Exception as e:  # noqa: BLE001  keep serving the previous result
             log(f"collection failed: {e}")
             return
-        self._latest = render(
-            [*samples, sample("syncthing_exporter_last_collect_timestamp_seconds", time.time())]
-        ).encode()
         self._ready.set()
 
     def latest(self, wait: float) -> bytes | None:
@@ -591,7 +641,10 @@ def main() -> None:
         sys.exit("SYNCTHING_API_KEY is not set")
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, exit_on_signal)
-    api = make_api(cfg)
+    try:
+        api = make_api(cfg)
+    except ValueError as e:
+        sys.exit(str(e))
     completions = Completions(api, cfg.refresh)
 
     def collect_now() -> list[Sample]:

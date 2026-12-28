@@ -17,6 +17,17 @@ groups:
         annotations:
           summary: "Syncthing API is not answering"
 
+      # Background collection has not succeeded for 10 minutes. /metrics still
+      # answers, but every value is frozen, syncthing_up included, so no other
+      # alert can fire. Raise 600 if COLLECT_INTERVAL is set near or above it.
+      - alert: SyncthingExporterStale
+        expr: time() - syncthing_exporter_last_collect_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Syncthing exporter is serving stale data (last collection {{ $value | humanizeDuration }} ago)"
+
       # A device (not paused by you) has not been seen for 7 days.
       - alert: SyncthingDeviceNotSeen
         expr: |
