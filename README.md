@@ -126,7 +126,7 @@ npm ci && npx pyright
 
 | Variable | Default | |
 |---|---|---|
-| `SYNCTHING_URL` | `http://syncthing:8384` | Syncthing GUI/API address |
+| `SYNCTHING_URL` | `http://syncthing:8384` | Syncthing GUI/API address; redirects are not followed, so use `https://` if the GUI requires it |
 | `SYNCTHING_API_KEY` | – | Required |
 | `SYNCTHING_INSECURE` | `0` | `1` accepts a self-signed certificate |
 | `LISTEN_ADDR` / `LISTEN_PORT` | `0.0.0.0` / `9984` | Exporter address |
