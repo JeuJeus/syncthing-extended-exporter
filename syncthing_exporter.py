@@ -523,14 +523,16 @@ class Collector:
             time.sleep(max(self._interval - (time.monotonic() - start), 0))
 
     def run_once(self) -> None:
+        # Nothing may escape: a dead thread would keep serving the last result,
+        # syncthing_up 1 included, and silence every alert.
         try:
             samples = self._collect()
+            self._latest = render(
+                [*samples, sample("syncthing_exporter_last_collect_timestamp_seconds", time.time())]
+            ).encode()
         except Exception as e:  # noqa: BLE001  keep serving the previous result
             log(f"collection failed: {e}")
             return
-        self._latest = render(
-            [*samples, sample("syncthing_exporter_last_collect_timestamp_seconds", time.time())]
-        ).encode()
         self._ready.set()
 
     def latest(self, wait: float) -> bytes | None:

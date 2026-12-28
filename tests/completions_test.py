@@ -158,5 +158,16 @@ class CompletionsTest(unittest.TestCase):
         self.assertEqual(self.completions.get(F, D)["needBytes"], 9)
 
 
+class CollectorTest(unittest.TestCase):
+    def test_a_failure_while_rendering_keeps_the_last_result(self) -> None:
+        results = [[exporter.sample("syncthing_up", 1)], [exporter.sample("not_in_help", 1)]]
+        collector = exporter.Collector(lambda: results.pop(0), 60)
+        collector.run_once()
+        first = collector.latest(0)
+        collector.run_once()  # render raises KeyError for the unknown metric
+        self.assertIsNotNone(first)
+        self.assertEqual(collector.latest(0), first)
+
+
 if __name__ == "__main__":
     unittest.main()
