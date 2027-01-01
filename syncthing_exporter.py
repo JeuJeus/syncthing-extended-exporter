@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Minimal Prometheus exporter for Syncthing. Python standard library only.
+Minimal Prometheus exporter for Syncthing. Python 3.15, standard library only.
 
 Purpose: alert the operator of a Syncthing server when devices they don't
 control (e.g. the family's phones and laptops) stop backing up to it. The
@@ -41,13 +41,14 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
 from types import FrameType
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
 # --- configuration -----------------------------------------------------------
 
@@ -407,7 +408,7 @@ def attempt(what: str, fn: Callable[[], list[Sample]]) -> list[Sample]:
 
 # --- completion, kept up to date by events -----------------------------------
 
-Share = tuple[str, str]  # folder ID, device ID
+type Share = tuple[str, str]  # folder ID, device ID
 
 
 class Completions:
@@ -479,7 +480,7 @@ class Completions:
         return completion
 
 
-Task = Callable[[], list[Sample]]
+type Task = Callable[[], list[Sample]]
 
 
 def remote_devices(folder: FolderConfig, my_id: str) -> list[str]:
@@ -560,7 +561,7 @@ class Collector:
         self._latest: bytes | None = None
         self._ready = threading.Event()
 
-    def start(self) -> "Collector":
+    def start(self) -> Collector:
         threading.Thread(target=self._loop, name="collector", daemon=True).start()
         return self
 
@@ -591,7 +592,7 @@ class Collector:
 
 # --- HTTP server -------------------------------------------------------------
 
-Response = tuple[int, dict[str, str], bytes]
+type Response = tuple[int, dict[str, str], bytes]
 METRICS_TYPE = {"Content-Type": "text/plain; version=0.0.4"}
 
 

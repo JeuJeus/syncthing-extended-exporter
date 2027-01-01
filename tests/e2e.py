@@ -29,11 +29,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from types import UnionType
-from typing import (Any, Callable, Generator, NamedTuple, cast, get_args, get_origin,
-                    get_type_hints, is_typeddict)
+from typing import Any, NamedTuple, cast, get_args, get_origin, get_type_hints, is_typeddict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import syncthing_exporter as exporter
@@ -58,7 +58,7 @@ PAYLOAD = "hello from st-b\n" * 1000
 DEVICE_ID = re.compile(r"[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}")
 
 # A JSON object sent to or received from the Syncthing API; its values are not checked.
-Json = dict[str, Any]
+type Json = dict[str, Any]
 
 # --- generic helpers ---------------------------------------------------------
 
@@ -142,7 +142,7 @@ def generate_ids(n: int) -> list[str]:
 
 
 @contextlib.contextmanager
-def docker_network() -> Generator[None, None, None]:
+def docker_network() -> Generator[None]:
     """Private network; on exit all containers of this run and the network are removed."""
     sh("docker", "network", "create", RUN)
     try:
@@ -205,8 +205,8 @@ def folder(fid: str, label: str, *device_ids: str) -> Json:
 
 # --- metrics -----------------------------------------------------------------
 
-Series = tuple[str, frozenset[tuple[str, str]]]  # name, labels
-Metrics = dict[Series, float]
+type Series = tuple[str, frozenset[tuple[str, str]]]  # name, labels
+type Metrics = dict[Series, float]
 LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})? (\S+)$")
 LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
@@ -281,7 +281,7 @@ def response_matches(api: exporter.Api, method: str, *args: str | int) -> bool:
     return True
 
 
-def api_checks(node: Node, folder_id: str, device_id: str) -> list["Check"]:
+def api_checks(node: Node, folder_id: str, device_id: str) -> list[Check]:
     """One check per method of the client, so new methods are covered as well."""
     api = exporter.make_api(exporter.load_config(
         {"SYNCTHING_URL": node.base, "SYNCTHING_API_KEY": KEY}))
@@ -358,7 +358,7 @@ def notices_unsharing_after_restart(s: "Scene") -> bool:
 
 # --- checks ------------------------------------------------------------------
 
-Check = tuple[str, Callable[[], bool]]
+type Check = tuple[str, Callable[[], bool]]
 
 
 @dataclass(frozen=True)

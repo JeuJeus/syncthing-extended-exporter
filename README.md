@@ -3,7 +3,7 @@
 [![Build](https://github.com/JeuJeus/syncthing-extended-exporter/actions/workflows/docker.yml/badge.svg?branch=main)](https://github.com/JeuJeus/syncthing-extended-exporter/actions/workflows/docker.yml)
 [![Image on GHCR](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/JeuJeus/syncthing-extended-exporter/pkgs/container/syncthing-extended-exporter)
 ![Platforms](https://img.shields.io/badge/platforms-amd64%20%7C%20arm64%20%7C%20arm%2Fv7-informational)
-![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/python-3.15-3776AB?logo=python&logoColor=white)
 [![Type checked: pyright strict](https://img.shields.io/badge/types-pyright%20strict-brightgreen)](pyrightconfig.json)
 [![License: AGPL-3.0](https://img.shields.io/github/license/JeuJeus/syncthing-extended-exporter)](LICENSE)
 
@@ -112,7 +112,7 @@ docker run -d -p 9984:9984 --read-only --cap-drop ALL --security-opt no-new-priv
 
 ## Tests
 
-All of these run in CI on every build. Locally the end-to-end and alert rule tests need Docker, and the Python tests need Python 3.12 or newer. The type check needs Node.js.
+All of these run in CI on every build. Locally the end-to-end and alert rule tests need Docker, and the Python tests need Python 3.15 or newer. The type check needs Node.js.
 
 - `tests/e2e.py`: starts two real Syncthing instances that share a folder, plus the exporter image, and checks the scraped metrics: connected, offline and paused devices, sync completion, a folder the peer does not share back, a folder in error state, system errors, the unreachable-Syncthing case, and both background and on-scrape collection. It also compares the real response of every Syncthing API call the exporter makes with the type declared for it, so a change in Syncthing's API fails the test. Finally it checks that a quiet collection makes no completion calls, and that a peer that stops sharing a folder is noticed, also after Syncthing restarts. Takes about 20 seconds.
 - `tests/completions_test.py`: unit tests for when the exporter trusts events and when it asks Syncthing again.

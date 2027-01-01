@@ -1,5 +1,5 @@
 {
   "include": ["syncthing_exporter.py", "tests"],
   "typeCheckingMode": "strict",
-  "pythonVersion": "3.12"
+  "pythonVersion": "3.15"
 }
