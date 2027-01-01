@@ -9,7 +9,11 @@ LABEL org.opencontainers.image.title="syncthing-extended-exporter" \
 # Apply pending Alpine security fixes, then strip what the exporter never uses
 # at runtime: pip/ensurepip, IDLE, pydoc, the test suite and the apk package
 # manager itself.
-RUN apk upgrade --no-cache \
+# The build cache would keep an old upgrade for as long as the base image
+# digest is unchanged, so CI passes the date: the upgrade reruns once a day.
+ARG APK_UPGRADE_DATE
+RUN echo "apk upgrade of ${APK_UPGRADE_DATE:-unset}" \
+ && apk upgrade --no-cache \
  && rm -rf /usr/local/bin/pip* /usr/local/bin/idle* /usr/local/bin/pydoc* \
            /usr/local/lib/python3.*/site-packages/pip* \
            /usr/local/lib/python3.*/ensurepip \

@@ -55,12 +55,17 @@ jobs:
           docker run --rm -v "$PWD":/w -w /w/tests --entrypoint promtool prom/prometheus:latest \
             test rules alerts_test.yml
 
+      # Reruns the Dockerfile's apk upgrade once a day despite the build cache.
+      - id: date
+        run: echo "today=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Build for end-to-end test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           load: true
           tags: syncthing-extended-exporter:test
+          build-args: APK_UPGRADE_DATE=${{ steps.date.outputs.today }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -107,6 +112,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: APK_UPGRADE_DATE=${{ steps.date.outputs.today }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
